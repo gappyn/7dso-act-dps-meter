@@ -1,0 +1,29 @@
+# DPS Meter — Seven Deadly Sins: Origin (ACT plugin)
+
+Plugin for **Advanced Combat Tracker (ACT)** that shows damage, healing and damage taken in 7DS Origin, in an MMORPG-style overlay.
+
+🇧🇷 [Leia em português](README.pt-BR.md)
+
+## ⚠️ Disclaimers
+- **Unofficial project**, not affiliated with Netmarble or the owners of *The Seven Deadly Sins*.
+- Third-party tools may violate the game's Terms of Service. **Use at your own risk**; there is no guarantee against bans.
+- Game updates can break the plugin at any time.
+- The game does not send other players' names outside dungeons, so they show as "Player 1234".
+- Don't use the plugin to expose or shame other players.
+
+## How it works
+- **Passively** reads the game's network traffic (it never touches the game's process, memory or files).
+- Uses Windows' built-in capture (**raw socket**, nothing to install); **Npcap** is optional and used automatically if the built-in mode fails.
+- Decodes the hits, splits them by player/hero/skill and sends them to ACT and the overlay.
+- **DPS / HEAL / TANK** tabs, encounters split by time without dealing damage, fight history, and **Game (dark)**, **Game (light)** and **Classic** themes. English and Portuguese.
+
+## Quick start
+1. Install ACT and run it **as administrator** (needed for the capture).
+2. ACT › Plugins › add `SDSOriginPlugin.dll`.
+   - If nothing from the game shows up: **7DS Origin** tab › **Allow ACT in firewall**, or install [Npcap](https://npcap.com) (optional).
+3. Play in windowed or borderless fullscreen. **Hold ALT** to click the overlay; **Ctrl+Shift+M** shows/hides it.
+
+## Layout
+- `act-plugin/Core` — capture, decoding and fight model.
+- `act-plugin/Plugin` — ACT plugin, overlay and themes.
+- `act-plugin/Replay` — tests a `.pcap` capture without the game.

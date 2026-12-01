@@ -1,0 +1,186 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace SDSOrigin.Core
+{
+    /// <summary>
+    /// Junta tudo: pacotes IPv4 -> fluxos TCP -> mensagens -> chave -> eventos.
+    /// Não é thread-safe: chame Feed sempre da mesma thread.
+    /// </summary>
+    public sealed class Engine
+    {
+        public event Action<Hit> HitDecoded;
+        public event Action<Spawn> Spawned;
+        public event Action<Dictionary<long, string>> RosterDecoded;
+        public event Action<long> MeIdentified;
+        public event Action<string> Log;
+
+        public string KeyFile { get; set; }
+        public byte[] Table { get; private set; }
+        public bool KeyConfirmed { get; private set; }
+        public long Packets, Messages, Hits, ParseErrors;
+        public long? MyId { get; private set; }
+        public string Server { get; private set; }
+
+        private const int MinLearn = 300;
+        private readonly Dictionary<(uint, ushort, uint, ushort), TcpStream> _streams = new Dictionary<(uint, ushort, uint, ushort), TcpStream>();
+        private readonly KeyLearner _learner = new KeyLearner();
+        // mensagens que interessam e chegaram antes da chave: processadas em ordem depois
+        private readonly List<(DateTime t, byte[] m, bool s2c)> _pending = new List<(DateTime, byte[], bool)>();
+        private readonly Dictionary<int, bool> _myCasts = new Dictionary<int, bool>();
+        private int _failsWithTable;
+        private bool _savedTable;
+
+        public Engine(string keyFile = null)
+        {
+            KeyFile = keyFile;
+            if (keyFile != null && File.Exists(keyFile))
+            {
+                var t = File.ReadAllBytes(keyFile);
+                if (t.Length == 256) { Table = t; _savedTable = true; }
+            }
+        }
+
+        public void Feed(DateTime time, byte[] ip)
+        {
+            Packets++;
+            int ihl = (ip[0] & 0x0F) * 4;
+            if (ip.Length < ihl + 20 || ip[9] != 6) return;                  // só TCP
+            int totalLen = (ip[2] << 8) | ip[3];
+            int ipEnd = Math.Min(ip.Length, totalLen > 0 ? totalLen : ip.Length);
+            uint src = BE32(ip, 12), dst = BE32(ip, 16);
+            int t = ihl;
+            ushort sport = (ushort)((ip[t] << 8) | ip[t + 1]);
+            ushort dport = (ushort)((ip[t + 2] << 8) | ip[t + 3]);
+            uint seq = BE32(ip, t + 4);
+            int doff = (ip[t + 12] >> 4) * 4;
+            int payloadLen = ipEnd - t - doff;
+            if (payloadLen <= 0) return;                                        // ACK sem dados
+            var payload = new byte[payloadLen];
+            Buffer.BlockCopy(ip, t + doff, payload, 0, payloadLen);
+
+            bool s2c = sport >= 10000 && sport <= 10999;                       // servidor do jogo
+            if (!s2c && !(dport >= 10000 && dport <= 10999)) return;
+            if (s2c) Server = $"{IpStr(src)}:{sport}";
+
+            var key = (src, sport, dst, dport);
+            if (!_streams.TryGetValue(key, out var st)) _streams[key] = st = new TcpStream();
+            foreach (var m in st.Feed(seq, payload)) OnMessage(time, m, s2c);
+        }
+
+        private static bool IsImpact(ushort id) => id == Msg.Impact || id == Msg.ObjImpact || id == Msg.ObjImpactList;
+
+        private static bool Interesting(ushort id, bool s2c) =>
+            s2c ? IsImpact(id) || id == Msg.Spawn || id == Msg.Roster : id == Msg.UseSkill;
+
+        private void OnMessage(DateTime time, byte[] m, bool s2c)
+        {
+            Messages++;
+            if (!KeyConfirmed) _learner.Observe(m);
+            var id = Msg.Id(m);
+            if (Interesting(id, s2c))
+            {
+                if (Table == null) { if (_pending.Count < 20000) _pending.Add((time, m, s2c)); }
+                else if (!Process(time, m, s2c) && !KeyConfirmed && IsImpact(id) && s2c)
+                {
+                    if (_pending.Count < 20000) _pending.Add((time, m, s2c));
+                    if (++_failsWithTable >= 5)
+                    {
+                        Log?.Invoke(L.T(_savedTable ? "chave salva não serve mais (atualização do jogo?), reaprendendo"
+                                                : "chave errada, reaprendendo"));
+                        Table = null;
+                        _savedTable = false;
+                        _failsWithTable = 0;
+                    }
+                }
+            }
+            if (Table == null && _learner.Messages >= MinLearn && _learner.Messages % 50 == 0) TryLearn();
+        }
+
+        /// <summary>Processa uma mensagem com a tabela atual. Devolve false se for dano que não decodifica.</summary>
+        private bool Process(DateTime time, byte[] m, bool s2c)
+        {
+            var id = Msg.Id(m);
+            if (!s2c) { HandleCast(m); return true; }
+            if (IsImpact(id))
+            {
+                var hits = Decode(m, id, Table);
+                if (hits == null) { ParseErrors++; return false; }
+                if (!KeyConfirmed)
+                {
+                    KeyConfirmed = true;
+                    Save();
+                    Log?.Invoke(L.T(_savedTable ? "chave salva confirmada" : "chave confirmada"));
+                }
+                foreach (var h in hits)
+                {
+                    h.Time = time;
+                    if (MyId == null && !h.FromObject && _myCasts.ContainsKey(h.CastId))
+                    {
+                        MyId = h.Attacker;
+                        Log?.Invoke(L.F("você é o ator {0}", MyId));
+                        MeIdentified?.Invoke(MyId.Value);
+                    }
+                    Hits++;
+                    HitDecoded?.Invoke(h);
+                }
+                return true;
+            }
+            try
+            {
+                var d = KeyLearner.Decrypt(m, Table);
+                if (id == Msg.Spawn) { var s = Parser.Spawn(d); if (s != null) Spawned?.Invoke(s); }
+                else if (id == Msg.Roster) { var r = Parser.Roster(d); if (r.Count > 0) RosterDecoded?.Invoke(r); }
+            }
+            catch (Exception) { }
+            return true;
+        }
+
+        private void TryLearn()
+        {
+            var cand = _learner.Build();
+            var impacts = _pending.Where(p => p.s2c && IsImpact(Msg.Id(p.m))).ToList();
+            int ok = impacts.Count(p => Decode(p.m, Msg.Id(p.m), cand) != null);
+            if (impacts.Count < 3 || ok < impacts.Count * 0.8) return;
+
+            Table = cand;
+            Log?.Invoke(L.F("chave aprendida com {0} mensagens", _learner.Messages));
+            var replay = _pending.ToList();
+            _pending.Clear();
+            foreach (var (t, m, s2c) in replay) Process(t, m, s2c);
+        }
+
+        private void HandleCast(byte[] m)
+        {
+            try
+            {
+                var (_, cast, skill) = Parser.UseSkill(KeyLearner.Decrypt(m, Table));
+                if (!Parser.Printable(skill)) return;
+                if (_myCasts.Count > 5000) _myCasts.Clear();
+                _myCasts[cast] = true;
+            }
+            catch (Exception) { }
+        }
+
+        private static List<Hit> Decode(byte[] m, ushort id, byte[] table)
+        {
+            try
+            {
+                var d = KeyLearner.Decrypt(m, table);
+                var hits = id == Msg.Impact ? Parser.Impact(d) : Parser.ObjectImpact(d, id);
+                return hits.All(Parser.Plausible) ? hits : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        private void Save()
+        {
+            try { if (KeyFile != null) File.WriteAllBytes(KeyFile, Table); } catch (Exception) { }
+        }
+
+        private static uint BE32(byte[] b, int i) => (uint)((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]);
+        private static string IpStr(uint a) => $"{a >> 24}.{(a >> 16) & 255}.{(a >> 8) & 255}.{a & 255}";
+    }
+}
