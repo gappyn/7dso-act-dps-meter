@@ -242,6 +242,8 @@ namespace SDSOrigin.Act
             public double PerSec, Share, Crit, BlockRate;
             public int Hits, Deaths;
             public bool Me;
+            public double Recent;                              // média dos últimos 10 s
+            public KeyValuePair<long, long>[] Series;          // linha do tempo (só no modo gráfico)
             public List<DetailRow> Detail;
         }
 
@@ -263,6 +265,9 @@ namespace SDSOrigin.Act
             public long Total;
             public int Segments;
             public bool Empty = true;
+            public long TopTotal = 1;                           // escala das barras (maior total)
+            public DateTime From, To;                           // intervalo do gráfico
+            public List<(long from, long to)> Ranges = new List<(long, long)>();   // trechos de combate (encontros), em segundos
             public List<Row> Rows = new List<Row>();
         }
 
@@ -303,6 +308,12 @@ namespace SDSOrigin.Act
 
             Func<Actor, Stat> sel = _cfg.Tab == "HEAL" ? (Func<Actor, Stat>)(a => a.Healing) : _cfg.Tab == "TANK" ? a => a.Taken : a => a.Damage;
             Func<Actor, Dictionary<string, Stat>> by = _cfg.Tab == "HEAL" ? (Func<Actor, Dictionary<string, Stat>>)(a => a.HealBy) : _cfg.Tab == "TANK" ? a => a.TakenFrom : a => a.DamageBy;
+            Func<Actor, Dictionary<long, long>> tl = _cfg.Tab == "HEAL" ? (Func<Actor, Dictionary<long, long>>)(a => a.HealTl) : _cfg.Tab == "TANK" ? a => a.TakenTl : a => a.DamageTl;
+            var until = s.Status == Status.Live ? DateTime.Now : f.End;
+            s.From = f.Start; s.To = until;
+            if (f.Segments.Count > 0)
+                foreach (var sg in f.Segments) s.Ranges.Add((Actor.Sec(sg.Start), Actor.Sec(sg.End)));
+            else s.Ranges.Add((Actor.Sec(f.Start), Actor.Sec(f.End)));
             var actors = f.Rows(_cfg.PerHero).Where(a => sel(a).Total > 0).OrderByDescending(a => sel(a).Total).ToList();
             s.Total = actors.Sum(a => sel(a).Total);
             s.TotalPerSec = s.Total / secs;
@@ -315,6 +326,8 @@ namespace SDSOrigin.Act
                     Share = s.Total == 0 ? 0 : (double)st.Total / s.Total, Crit = st.CritRate, Hits = st.Hits,
                     BlockRate = st.Hits == 0 ? 0 : (double)st.Blocks / st.Hits, Deaths = a.Deaths,
                     Me = _combat.MyId.HasValue && a.Id == _combat.MyId.Value,
+                    Recent = Actor.Recent(tl(a), until, 10),
+                    Series = _cfg.View == "graph" ? tl(a).ToArray() : null,
                 };
                 if (a.Name == _expanded)
                     r.Detail = by(a).OrderByDescending(kv => kv.Value.Total).Take(12).Select(kv => new DetailRow
@@ -325,7 +338,45 @@ namespace SDSOrigin.Act
                     }).ToList();
                 s.Rows.Add(r);
             }
+            s.TopTotal = Math.Max(1, s.Rows.Count > 0 ? s.Rows.Max(r => r.Total) : 1);
+            SortRows(s.Rows);
             return s;
+        }
+
+        // ------------------------------------------------------------------ ordenação (clique no cabeçalho)
+
+        private string _sortId;          // null = padrão (total, maior primeiro)
+        private bool _sortAsc;
+
+        private void SortRows(List<Row> rows)
+        {
+            if (_sortId == null) return;
+            Func<Row, IComparable> key = _sortId == "name" ? (Func<Row, IComparable>)(r => r.Name) : r => SortValue(r, _sortId);
+            var sorted = _sortAsc ? rows.OrderBy(key).ToList() : rows.OrderByDescending(key).ToList();
+            rows.Clear(); rows.AddRange(sorted);
+        }
+
+        private static double SortValue(Row r, string id)
+        {
+            switch (id)
+            {
+                case "rate": return r.PerSec;
+                case "recent": return r.Recent;
+                case "pct": case "total": return r.Total;
+                case "crit": return r.Crit;
+                case "block": return r.BlockRate;
+                case "max": return r.Max;
+                case "hits": return r.Hits;
+                case "deaths": return r.Deaths;
+                default: return r.Total;
+            }
+        }
+
+        private void ClickSort(string id)
+        {
+            if (_sortId == id) { if (_sortAsc) { _sortId = null; _sortAsc = false; } else _sortAsc = true; }   // desc -> asc -> padrão
+            else { _sortId = id; _sortAsc = id == "name"; }
+            Refresh2();
         }
 
         // ------------------------------------------------------------------ colunas
@@ -333,42 +384,64 @@ namespace SDSOrigin.Act
         /// <summary>Uma coluna da tabela. Prioridade baixa some primeiro quando o overlay é estreito.</summary>
         private sealed class Col
         {
-            public string Head, Tip;
+            public string Id, Head, Tip;
             public int Width, Priority;
             public Func<Row, string> Cell;
             public Func<DetailRow, string> DetailCell;
         }
 
-        private List<Col> Columns()
+        /// <summary>Todas as colunas possíveis da aba, na ordem padrão.</summary>
+        private List<Col> Catalog(string tab)
         {
             float k = _cfg.FontScale / 100f;
             int W(int w) => (int)(w * k);
-            string tab = _cfg.Tab;
             var rate = tab == "HEAL" ? "HPS" : tab == "TANK" ? "DTPS" : "DPS";
             var total = L.T(tab == "HEAL" ? "Cura" : tab == "TANK" ? "Recebido" : "Dano");
             var rateTip = L.T(tab == "HEAL" ? "HPS: cura por segundo de combate" : tab == "TANK" ? "DTPS: dano recebido por segundo de combate" : "DPS: dano por segundo de combate");
             var cols = new List<Col>
             {
-                new Col { Head = rate, Tip = rateTip, Width = W(64), Priority = 10, Cell = r => Fmt(r.PerSec), DetailCell = d => "" },
-                new Col { Head = "%", Tip = L.T("Parte do total da equipe (no detalhe: parte do total do jogador)"), Width = W(42), Priority = 8, Cell = r => Pct(r.Share), DetailCell = d => Pct(d.Share) },
-                new Col { Head = total, Tip = L.F("{0} total na luta / encontro", total), Width = W(62), Priority = 6, Cell = r => Fmt(r.Total), DetailCell = d => Fmt(d.Total) },
+                new Col { Id = "rate", Head = rate, Tip = rateTip, Width = W(64), Priority = 10, Cell = r => Fmt(r.PerSec), DetailCell = d => "" },
+                new Col { Id = "recent", Head = "10s", Tip = L.F("{0} dos últimos 10 segundos (agora)", rate), Width = W(54), Priority = 5, Cell = r => Fmt(r.Recent), DetailCell = d => "" },
+                new Col { Id = "pct", Head = "%", Tip = L.T("Parte do total da equipe (no detalhe: parte do total do jogador)"), Width = W(42), Priority = 8, Cell = r => Pct(r.Share), DetailCell = d => Pct(d.Share) },
+                new Col { Id = "total", Head = total, Tip = L.F("{0} total na luta / encontro", total), Width = W(62), Priority = 6, Cell = r => Fmt(r.Total), DetailCell = d => Fmt(d.Total) },
             };
             if (tab == "TANK")
-            {
-                cols.Add(new Col { Head = L.T("Bloq"), Tip = L.T("Golpes recebidos que foram bloqueados"), Width = W(42), Priority = 4, Cell = r => Pct(r.BlockRate), DetailCell = d => Pct(d.BlockRate) });
-                cols.Add(new Col { Head = L.T("Máx"), Tip = L.T("Maior golpe recebido"), Width = W(58), Priority = 3, Cell = r => Fmt(r.Max), DetailCell = d => Fmt(d.Max) });
-                cols.Add(new Col { Head = L.T("Golpes"), Tip = L.T("Quantidade de golpes recebidos"), Width = W(48), Priority = 1, Cell = r => r.Hits.ToString(), DetailCell = d => d.Hits.ToString() });
-                cols.Add(new Col { Head = L.T("Mortes"), Tip = L.T("Vezes que o HP chegou a zero"), Width = W(48), Priority = 2, Cell = r => r.Deaths.ToString(), DetailCell = d => "" });
-            }
+                cols.Add(new Col { Id = "block", Head = L.T("Bloq"), Tip = L.T("Golpes recebidos que foram bloqueados"), Width = W(42), Priority = 4, Cell = r => Pct(r.BlockRate), DetailCell = d => Pct(d.BlockRate) });
             else
-            {
-                cols.Add(new Col { Head = "Crit", Tip = L.T("Taxa de acerto crítico"), Width = W(42), Priority = 4, Cell = r => Pct(r.Crit), DetailCell = d => Pct(d.Crit) });
-                cols.Add(new Col { Head = L.T("Máx"), Tip = L.T(tab == "HEAL" ? "Maior cura" : "Maior golpe"), Width = W(58), Priority = 3, Cell = r => Fmt(r.Max), DetailCell = d => Fmt(d.Max) });
-                cols.Add(new Col { Head = L.T("Golpes"), Tip = L.T("Quantidade de golpes (golpes múltiplos contam separados)"), Width = W(48), Priority = 2, Cell = r => r.Hits.ToString(), DetailCell = d => d.Hits.ToString() });
-            }
-            int fixedLeft = NameX(), nameMin = W(96);
+                cols.Add(new Col { Id = "crit", Head = "Crit", Tip = L.T("Taxa de acerto crítico"), Width = W(42), Priority = 4, Cell = r => Pct(r.Crit), DetailCell = d => Pct(d.Crit) });
+            cols.Add(new Col { Id = "max", Head = L.T("Máx"), Tip = L.T(tab == "HEAL" ? "Maior cura" : tab == "TANK" ? "Maior golpe recebido" : "Maior golpe"), Width = W(58), Priority = 3, Cell = r => Fmt(r.Max), DetailCell = d => Fmt(d.Max) });
+            cols.Add(new Col { Id = "hits", Head = L.T("Golpes"), Tip = L.T(tab == "TANK" ? "Quantidade de golpes recebidos" : "Quantidade de golpes (golpes múltiplos contam separados)"), Width = W(48), Priority = 2, Cell = r => r.Hits.ToString(), DetailCell = d => d.Hits.ToString() });
+            cols.Add(new Col { Id = "deaths", Head = L.T("Mortes"), Tip = L.T("Vezes que o HP chegou a zero"), Width = W(48), Priority = 1, Cell = r => r.Deaths.ToString(), DetailCell = d => "" });
+            return cols;
+        }
+
+        private static string DefaultCols(string tab) =>
+            tab == "TANK" ? "rate,pct,total,block,max,hits,deaths" : tab == "HEAL" ? "rate,pct,total,crit,max,hits" : "rate,recent,pct,total,crit,max,hits";
+
+        /// <summary>Colunas escolhidas (e na ordem escolhida) para a aba; "rate" sempre fica.</summary>
+        private List<string> ChosenIds(string tab)
+        {
+            var raw = tab == "HEAL" ? _cfg.ColsHEAL : tab == "TANK" ? _cfg.ColsTANK : _cfg.ColsDPS;
+            if (string.IsNullOrWhiteSpace(raw)) raw = DefaultCols(tab);
+            var ids = raw.Split(',').Select(x => x.Trim()).Where(x => x != "").Distinct().ToList();
+            if (!ids.Contains("rate")) ids.Insert(0, "rate");
+            return ids;
+        }
+
+        private void SetChosenIds(string tab, List<string> ids)
+        {
+            var v = string.Join(",", ids);
+            if (tab == "HEAL") _cfg.ColsHEAL = v; else if (tab == "TANK") _cfg.ColsTANK = v; else _cfg.ColsDPS = v;
+            _saveCfg();
+        }
+
+        private List<Col> Columns()
+        {
+            var cat = Catalog(_cfg.Tab);
+            var cols = ChosenIds(_cfg.Tab).Select(id => cat.FirstOrDefault(c => c.Id == id)).Where(c => c != null).ToList();
+            int fixedLeft = NameX(), nameMin = (int)(96 * _cfg.FontScale / 100f);
             while (cols.Count > 1 && fixedLeft + nameMin + cols.Sum(c => c.Width) + 8 > Width)
-                cols.Remove(cols.OrderBy(c => c.Priority).First());
+                cols.Remove(cols.Where(c => c.Id != "rate").OrderBy(c => c.Priority).First());
             return cols;
         }
 
@@ -397,8 +470,11 @@ namespace SDSOrigin.Act
             int y = DrawHeader(g, s);
             if (_cfg.Collapsed) { animating = DrawCollapsed(g, s, y); DrawFrame(g, accent); Finish(animating); return; }
             y = DrawTabBar(g, s, y);
+            y = DrawWarning(g, y);
 
             if (_panel != PanelKind.None) { DrawPanel(g, y); DrawFrame(g, accent); Finish(false); return; }
+
+            if (!_cfg.Onboarded) { DrawOnboarding(g, y); DrawFrame(g, accent); Finish(false); return; }
 
             if (s.Empty)
             {
@@ -408,12 +484,14 @@ namespace SDSOrigin.Act
                 return;
             }
 
+            if (_cfg.View == "graph") { DrawGraph(g, s, y); DrawFrame(g, accent); DrawTooltip(g); Finish(false); return; }
+
             var cols = Columns();
             y = DrawColumnHeads(g, cols, y);
             if (s.Rows.Count == 0)
                 DrawText(g, L.T("Sem dados nesta aba."), _font, _t.Dim, new Rectangle(12, y + 6, Width - 24, RowH), TextFormatFlags.Left);
 
-            double top = s.Rows.Count > 0 ? s.Rows[0].Total : 1;
+            double top = s.TopTotal;
             int rank = 0;
             foreach (var r in s.Rows)
             {
@@ -471,6 +549,13 @@ namespace SDSOrigin.Act
             bx -= bh + 4;
             var colR = new Rectangle(bx, by, bh, bh);
             HeaderButton(g, colR, _cfg.Collapsed ? "▸" : "▾", ToggleCollapsed, false, L.T(_cfg.Collapsed ? "Expandir" : "Recolher: mostra só a sua linha"));
+            if (!s.Empty)
+            {
+                bx -= bh + 4;
+                var copyR = new Rectangle(bx, by, bh, bh);
+                HeaderButton(g, copyR, "", CopyParse, false, L.T("Copiar o resultado (para colar no chat / Discord)"));
+                DrawCopyIcon(g, copyR, _t.HeaderText);
+            }
             if (_fightIndex < 0 && _combat.Current != null)
             {
                 var label = Width < 400 ? "■" : L.T("■ Encerrar");
@@ -492,7 +577,8 @@ namespace SDSOrigin.Act
             var rw = right == "" ? 0 : TextRenderer.MeasureText(right, _font).Width + 4;
             bx -= rw + 8;
             DrawText(g, right, _font, _t.HeaderText, new Rectangle(bx, 0, rw, HeaderH - 2), TextFormatFlags.Right);
-            DrawText(g, s.Title, _title, _t.HeaderText, new Rectangle(x, 0, Math.Max(10, bx - x - 4), HeaderH - 2), TextFormatFlags.Left);
+            var title = DateTime.Now < _toastUntil ? _toast : s.Title;
+            DrawText(g, title, _title, DateTime.Now < _toastUntil ? _t.Live : _t.HeaderText, new Rectangle(x, 0, Math.Max(10, bx - x - 4), HeaderH - 2), TextFormatFlags.Left);
             return HeaderH;
         }
 
@@ -535,7 +621,18 @@ namespace SDSOrigin.Act
                 _hot.Add((r, () => { _cfg.Tab = tab; _saveCfg(); Refresh2(); }));
                 _tips.Add((r, L.T(t == "DPS" ? "Dano causado" : t == "HEAL" ? "Cura feita" : "Dano recebido (tanque)")));
             }
-            int x = 6 + 3 * (tw + 3) + 6;
+            int x = 6 + 3 * (tw + 3) + 4;
+            // alternar tabela / gráfico
+            if (!s.Empty)
+            {
+                var vr = new Rectangle(x, y + 4, th + 4, th);
+                bool graph = _cfg.View == "graph";
+                FillRound(g, vr, 5, graph ? _t.Selected : Hover(vr) ? _t.ButtonHover : _t.Button, _t.CardBorder);
+                if (graph) DrawTableIcon(g, vr, _t.ButtonText); else DrawGraphIcon(g, vr, _t.ButtonText);
+                _hot.Add((vr, () => { _cfg.View = graph ? "table" : "graph"; _saveCfg(); Refresh2(); }));
+                _tips.Add((vr, L.T(graph ? "Voltar para a tabela" : "Gráfico da luta (por segundo)")));
+                x += vr.Width + 6;
+            }
             // seletor de luta / encontro (abre o painel)
             if (!s.Empty || _combat.History.Count > 0)
             {
@@ -566,14 +663,19 @@ namespace SDSOrigin.Act
             using (var b = new SolidBrush(_t.ColHead)) g.FillRectangle(b, 0, y, Width, ColH);
             using (var p = new Pen(_t.CardBorder)) g.DrawLine(p, 0, y + ColH - 1, Width, y + ColH - 1);
             DrawText(g, "#", _smallBold, _t.ColHeadText, new Rectangle(2, y, 22, ColH), TextFormatFlags.HorizontalCenter);
-            DrawText(g, L.T("NOME"), _smallBold, _t.ColHeadText, new Rectangle(NameX(), y, 120, ColH), TextFormatFlags.Left);
+            var nameR = new Rectangle(NameX(), y, 120, ColH);
+            DrawText(g, L.T("NOME") + Arrow("name"), _smallBold, Hover(nameR) ? _t.Accent : _t.ColHeadText, nameR, TextFormatFlags.Left);
+            _hot.Add((nameR, () => ClickSort("name")));
+            _tips.Add((nameR, L.T("Clique para ordenar por nome")));
             int x = Width - 8;
             foreach (var c in Enumerable.Reverse(cols))
             {
                 x -= c.Width;
                 var r = new Rectangle(x, y, c.Width, ColH);
-                DrawText(g, c.Head.ToUpperInvariant(), _smallBold, Hover(r) ? _t.Accent : _t.ColHeadText, r, TextFormatFlags.Right);
-                _tips.Add((r, c.Tip));
+                DrawText(g, Arrow(c.Id) + c.Head.ToUpperInvariant(), _smallBold, Hover(r) || _sortId == c.Id ? _t.Accent : _t.ColHeadText, r, TextFormatFlags.Right);
+                var id = c.Id;
+                _hot.Add((r, () => ClickSort(id)));
+                _tips.Add((r, c.Tip + "  ·  " + L.T("clique para ordenar")));
             }
             return y + ColH;
         }
@@ -607,12 +709,8 @@ namespace SDSOrigin.Act
             DrawText(g, rank.ToString(), _bold, text, new Rectangle(4, y, 20, RowH), TextFormatFlags.HorizontalCenter);
             if (_cfg.PerHero)
             {
-                // "ícone" do herói: selo na cor do herói com as iniciais (como o ícone de job)
-                int isz = RowH - 6;
-                var icon = new Rectangle(NameX() - isz - 4, y + 3, isz, isz);
-                FillRound(g, icon, 4, col, Color.FromArgb(120, 0, 0, 0));
-                TextRenderer.DrawText(g, Initials(r.Hero), _smallBold, new Rectangle(icon.X - 4, icon.Y, icon.Width + 8, icon.Height), Color.White,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                int isz = RowH - 4;
+                DrawHeroIcon(g, r.Hero, col, new Rectangle(NameX() - isz - 4, y + 2, isz, isz));
             }
 
             int x = Width - 8;
@@ -623,7 +721,8 @@ namespace SDSOrigin.Act
             }
             var nameFont = r.Me ? _nameBold : _name;
             var nameR = new Rectangle(NameX(), y, Math.Max(20, x - NameX() - 4), RowH);
-            DrawText(g, r.Name, nameFont, text, nameR, TextFormatFlags.Left);
+            if (_cfg.HideNames && !r.Me) DrawBlurred(g, r.Name, nameFont, text, nameR);
+            else DrawText(g, r.Name, nameFont, text, nameR, TextFormatFlags.Left);
             var key = r.Key;
             _hot.Add((rr, () => { _expanded = _expanded == key ? null : key; Refresh2(); }));
             _tips.Add((new Rectangle(0, y, NameX() + 140, RowH), L.T(r.Detail == null ? "Clique para ver o detalhe por skill" : "Clique para fechar o detalhe")));
@@ -663,7 +762,14 @@ namespace SDSOrigin.Act
                 }
                 // a coluna de taxa (DPS) fica vazia no detalhe: o nome da skill usa esse espaço
                 int nameRight = x + cols[0].Width;
-                DrawText(g, d.Name, _nameSmall, _t.Text, new Rectangle(NameX() + 4, y, Math.Max(20, nameRight - NameX() - 8), DetailH), TextFormatFlags.Left);
+                int dx = NameX() + 4;
+                var skillHero = d.Name.Contains(": ") ? d.Name.Substring(0, d.Name.IndexOf(": ")) : null;
+                if (skillHero != null && Icons.Get(skillHero) != null)
+                {
+                    DrawHeroIcon(g, skillHero, ColorOf(skillHero, skillHero), new Rectangle(dx, y + 1, DetailH - 2, DetailH - 2));
+                    dx += DetailH + 2;
+                }
+                DrawText(g, d.Name, _nameSmall, _t.Text, new Rectangle(dx, y, Math.Max(20, nameRight - dx - 4), DetailH), TextFormatFlags.Left);
                 y += DetailH;
             }
             using (var p = new Pen(col, 2)) g.DrawLine(p, NameX() - 6, top + 1, NameX() - 6, y - 1);   // guia do detalhe
@@ -709,7 +815,7 @@ namespace SDSOrigin.Act
                 return false;
             }
             int rank = s.Rows.IndexOf(me) + 1;
-            return DrawRow(g, Columns(), me, rank, Math.Max(1, s.Rows[0].Total), y);
+            return DrawRow(g, Columns(), me, rank, s.TopTotal, y);
         }
 
         private void DrawFrame(Graphics g, Color accent)
@@ -867,7 +973,7 @@ namespace SDSOrigin.Act
         // Menus suspensos do Windows fecham sozinhos no clique quando o app ativo é o jogo
         // (o overlay nunca rouba o foco), então todo menu é desenhado dentro do overlay.
 
-        private enum PanelKind { None, Picker, Menu, Rename }
+        private enum PanelKind { None, Picker, Menu, Rename, Columns }
         private PanelKind _panel;
         private int _panelScroll;
 
@@ -880,7 +986,7 @@ namespace SDSOrigin.Act
         }
 
         /// <summary>Para testes: abre um painel ("picker", "menu").</summary>
-        public void OpenPanel(string name) { _panel = name == "picker" ? PanelKind.Picker : name == "menu" ? PanelKind.Menu : PanelKind.None; Refresh2(); }
+        public void OpenPanel(string name) { _panel = name == "picker" ? PanelKind.Picker : name == "menu" ? PanelKind.Menu : name == "columns" ? PanelKind.Columns : PanelKind.None; Refresh2(); }
 
         private sealed class PanelItem
         {
@@ -888,6 +994,7 @@ namespace SDSOrigin.Act
             public bool Header, Checked, Toggle, Selected, Disabled;
             public int Indent;
             public Action Click;
+            public List<(string label, Action act)> Actions;   // botões pequenos à direita (▲ ▼ nas colunas)
             public string[] Choices;          // opções em "pílulas" (tema, tamanho do texto, opacidade)
             public int Chosen;
             public Action<int> Choose;
@@ -943,16 +1050,53 @@ namespace SDSOrigin.Act
                     var ops = new[] { 1.0, 0.9, 0.8, 0.7, 0.6 };
                     items.Add(new PanelItem { Text = L.T("Opacidade"), Choices = ops.Select(v => $"{v * 100:0}%").ToArray(), Chosen = Array.FindIndex(ops, v => Math.Abs(v - _cfg.Opacity) < 0.01), Choose = i => { SetOpacity(ops[i]); SettingsChanged?.Invoke(); } });
                     items.Add(new PanelItem { Header = true, Text = L.T("LUTA") });
+                    items.Add(new PanelItem { Text = L.T("Copiar resultado"), Disabled = SelectedFight() == null, Click = () => { _panel = PanelKind.None; CopyParse(); } });
                     items.Add(new PanelItem { Text = L.T("■ Encerrar luta"), Disabled = _combat.Current == null, Click = () => { _panel = PanelKind.None; EndFight(); } });
                     items.Add(new PanelItem { Text = L.T("Lutas e encontros…"), Click = () => { _panel = PanelKind.Picker; _panelScroll = 0; Invalidate(); } });
                     items.Add(new PanelItem { Text = L.T("Renomear inimigo…"), Disabled = SelectedFight() == null, Click = () => { _panel = PanelKind.Rename; _panelScroll = 0; Invalidate(); } });
                     items.Add(new PanelItem { Header = true, Text = L.T("EXIBIÇÃO") });
                     items.Add(new PanelItem { Text = L.T("Uma linha por herói"), Toggle = true, Checked = _cfg.PerHero, Click = TogglePerHero });
                     items.Add(new PanelItem { Text = L.T("Recolher (só minha linha)"), Toggle = true, Checked = _cfg.Collapsed, Click = ToggleCollapsed });
+                    items.Add(new PanelItem { Text = L.T("Esconder nomes dos outros jogadores"), Toggle = true, Checked = _cfg.HideNames, Click = () => { _cfg.HideNames = !_cfg.HideNames; _saveCfg(); } });
+                    items.Add(new PanelItem { Text = L.T("Gráfico em vez da tabela"), Toggle = true, Checked = _cfg.View == "graph", Click = () => { _cfg.View = _cfg.View == "graph" ? "table" : "graph"; _saveCfg(); Refresh2(); } });
+                    items.Add(new PanelItem { Text = L.F("Colunas da aba {0}…", _cfg.Tab), Click = () => { _panel = PanelKind.Columns; _panelScroll = 0; Invalidate(); } });
+                    items.Add(new PanelItem { Text = L.T("Pasta de ícones dos heróis…"), Right = L.F("{0} ícones", Icons.Count), Click = () => { _panel = PanelKind.None; Icons.OpenFolder(); } });
+                    items.Add(new PanelItem { Text = L.T("Mostrar as dicas de novo"), Click = () => { _cfg.Onboarded = false; _panel = PanelKind.None; _saveCfg(); Invalidate(); } });
                     items.Add(new PanelItem { Header = true, Text = L.T("JANELA") });
                     items.Add(new PanelItem { Text = L.T("Travar posição e tamanho"), Toggle = true, Checked = _cfg.Locked, Click = () => { _cfg.Locked = !_cfg.Locked; _saveCfg(); SettingsChanged?.Invoke(); } });
                     items.Add(new PanelItem { Text = L.T("Clicável só segurando ALT"), Right = "Ctrl+Shift+L", Toggle = true, Checked = _cfg.AltOnly, Click = () => { _cfg.AltOnly = !_cfg.AltOnly; ApplyClickThrough(); _saveCfg(); SettingsChanged?.Invoke(); } });
                     items.Add(new PanelItem { Text = L.T("Esconder overlay"), Right = "Ctrl+Shift+M", Click = () => { _panel = PanelKind.None; ToggleVisible(); } });
+                }
+                else if (_panel == PanelKind.Columns)
+                {
+                    var tab = _cfg.Tab;
+                    var chosen = ChosenIds(tab);
+                    var cat = Catalog(tab);
+                    items.Add(new PanelItem { Header = true, Text = L.F("COLUNAS DA ABA {0} (liga/desliga e ordem)", tab) });
+                    // escolhidas na ordem atual, depois as desligadas
+                    foreach (var c in chosen.Select(id => cat.FirstOrDefault(x => x.Id == id)).Where(x => x != null).Concat(cat.Where(x => !chosen.Contains(x.Id))))
+                    {
+                        var id = c.Id;
+                        bool on = chosen.Contains(id);
+                        var it = new PanelItem
+                        {
+                            Text = c.Head + "  —  " + c.Tip, Toggle = true, Checked = on,
+                            Click = id == "rate" ? (Action)(() => { }) : () =>
+                            {
+                                var ids = ChosenIds(tab);
+                                if (ids.Contains(id)) ids.Remove(id); else ids.Add(id);
+                                SetChosenIds(tab, ids);
+                            },
+                        };
+                        if (on)
+                            it.Actions = new List<(string, Action)>
+                            {
+                                ("▲", () => { var ids = ChosenIds(tab); int i = ids.IndexOf(id); if (i > 0) { ids.RemoveAt(i); ids.Insert(i - 1, id); SetChosenIds(tab, ids); } }),
+                                ("▼", () => { var ids = ChosenIds(tab); int i = ids.IndexOf(id); if (i >= 0 && i < ids.Count - 1) { ids.RemoveAt(i); ids.Insert(i + 1, id); SetChosenIds(tab, ids); } }),
+                            };
+                        items.Add(it);
+                    }
+                    items.Add(new PanelItem { Text = L.T("Restaurar colunas padrão"), Click = () => { SetChosenIds(tab, DefaultCols(tab).Split(',').ToList()); } });
                 }
                 else if (_panel == PanelKind.Rename)
                 {
@@ -973,7 +1117,7 @@ namespace SDSOrigin.Act
         private void DrawPanel(Graphics g, int y)
         {
             using (var b = new SolidBrush(_t.Body)) g.FillRectangle(b, 0, y, Width, Height - y);
-            var title = L.T(_panel == PanelKind.Picker ? "Lutas e encontros" : _panel == PanelKind.Rename ? "Renomear inimigo" : "Menu");
+            var title = L.T(_panel == PanelKind.Picker ? "Lutas e encontros" : _panel == PanelKind.Rename ? "Renomear inimigo" : _panel == PanelKind.Columns ? "Colunas" : "Menu");
             DrawText(g, title, _title, _t.Light ? _t.Text : _t.HeaderText, new Rectangle(10, y, Width - 100, ItemH + 4), TextFormatFlags.Left);
             var closeR = new Rectangle(Width - 82, y + 3, 72, ItemH - 2);
             FillRound(g, closeR, 5, Hover(closeR) ? _t.ButtonHover : _t.Button, _t.CardBorder);
@@ -1034,6 +1178,20 @@ namespace SDSOrigin.Act
                     _hot.Add((r, it.Click));
                 }
                 var rw = string.IsNullOrEmpty(it.Right) ? 0 : TextRenderer.MeasureText(it.Right, _small).Width + 8;
+                if (it.Actions != null)
+                {
+                    int ax = Width - 10;
+                    foreach (var (label, act) in Enumerable.Reverse(it.Actions))
+                    {
+                        var ar = new Rectangle(ax - ItemH + 2, y + 2, ItemH - 4, ItemH - 5);
+                        FillRound(g, ar, 4, Hover(ar) ? _t.ButtonHover : _t.Button, _t.CardBorder);
+                        DrawText(g, label, _small, _t.ButtonText, ar, TextFormatFlags.HorizontalCenter);
+                        var a2 = act;
+                        _hot.Insert(0, (ar, () => { a2(); Invalidate(); }));   // antes do clique da linha
+                        ax -= ItemH;
+                    }
+                    rw = Width - 10 - ax;
+                }
                 DrawText(g, it.Text, it.Selected ? _nameBold : _name, color, new Rectangle(x, y, Width - x - rw - 10, ItemH), TextFormatFlags.Left);
                 if (rw > 0) DrawText(g, it.Right, _small, _t.Dim, new Rectangle(Width - rw - 10, y, rw, ItemH), TextFormatFlags.Right);
                 y += ItemH;
@@ -1051,6 +1209,270 @@ namespace SDSOrigin.Act
                 }
             }
         }
+
+        // ------------------------------------------------------------------ copiar resultado
+
+        private string _toast;
+        private DateTime _toastUntil;
+
+        private void Toast(string text) { _toast = text; _toastUntil = DateTime.Now.AddSeconds(2.5); Invalidate(); }
+
+        /// <summary>Texto curto da luta/aba atual para colar no chat ou Discord (uma linha).</summary>
+        public string ParseText()
+        {
+            var s = _snap;
+            if (s.Empty) return null;
+            var parts = new List<string> { $"[7DSO {_cfg.Tab}] {s.Title} · {s.Clock} · {Fmt(s.TotalPerSec)} {RateName()}" };
+            int rank = 0, hidden = 0;
+            foreach (var r in s.Rows.Take(8))
+            {
+                rank++;
+                var name = _cfg.HideNames && !r.Me ? L.F("Jogador {0}", "#" + (++hidden)) : r.Name;
+                parts.Add($"{rank}. {name} {Fmt(r.PerSec)} ({Pct(r.Share)}" + (_cfg.Tab == "TANK" ? ")" : $", crit {Pct(r.Crit)})"));
+            }
+            return string.Join("  |  ", parts);
+        }
+
+        private void CopyParse()
+        {
+            var text = ParseText();
+            if (text == null) return;
+            try { Clipboard.SetText(text); Toast(L.T("✓ Copiado! Cole no chat com Ctrl+V")); }
+            catch (Exception) { Toast(L.T("Não foi possível copiar")); }
+        }
+
+        // ------------------------------------------------------------------ nomes escondidos
+
+        /// <summary>Desenha o texto borrado (reduz e amplia de novo), como o "blur names" dos overlays de MMORPG.</summary>
+        private void DrawBlurred(Graphics g, string text, Font font, Color color, Rectangle r)
+        {
+            int w = Math.Max(8, Math.Min(r.Width, TextRenderer.MeasureText(text, font).Width + 4)), h = r.Height;
+            using (var small = new Bitmap(Math.Max(2, w / 5), Math.Max(2, h / 5)))
+            {
+                using (var big = new Bitmap(w, h))
+                {
+                    using (var bg = Graphics.FromImage(big))
+                    {
+                        bg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        TextRenderer.DrawText(bg, text, font, new Rectangle(0, 0, w, h), color, Color.Transparent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                    }
+                    using (var sg = Graphics.FromImage(small))
+                    {
+                        sg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                        sg.DrawImage(big, 0, 0, small.Width, small.Height);
+                    }
+                }
+                var old = g.InterpolationMode;
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(small, new Rectangle(r.X, r.Y, w, h));
+                g.InterpolationMode = old;
+            }
+        }
+
+        // ------------------------------------------------------------------ ícones dos heróis
+
+        /// <summary>Selo do herói: a imagem da pasta de ícones, ou as iniciais na cor do herói.</summary>
+        private void DrawHeroIcon(Graphics g, string hero, Color col, Rectangle r)
+        {
+            var img = Icons.Get(hero);
+            if (img != null)
+            {
+                var old = g.InterpolationMode;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                using (var path = RoundRect(r, 4))
+                {
+                    var clip = g.Clip;
+                    g.SetClip(path, CombineMode.Intersect);
+                    g.DrawImage(img, r);
+                    g.Clip = clip;
+                }
+                g.InterpolationMode = old;
+                FillRound(g, r, 4, Color.Empty, Color.FromArgb(160, _t.Gold));
+                return;
+            }
+            FillRound(g, r, 4, col, Color.FromArgb(120, 0, 0, 0));
+            TextRenderer.DrawText(g, Initials(hero), _smallBold, new Rectangle(r.X - 4, r.Y, r.Width + 8, r.Height), Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+
+        // ------------------------------------------------------------------ gráfico da luta
+
+        /// <summary>Linhas por segundo (média móvel de 5 s) das 6 primeiras linhas da aba.</summary>
+        private void DrawGraph(Graphics g, Snapshot s, int y)
+        {
+            var rows = s.Rows.Where(r => r.Series != null && r.Series.Length > 0).Take(6).ToList();
+            var area = new Rectangle(52, y + 22, Width - 64, Height - y - 22 - 22);
+            if (rows.Count == 0 || area.Width < 60 || area.Height < 40)
+            {
+                DrawText(g, L.T("Sem dados nesta aba."), _font, _t.Dim, new Rectangle(12, y + 6, Width - 24, RowH), TextFormatFlags.Left);
+                return;
+            }
+            // eixo X = só os segundos dentro dos encontros, um depois do outro (as pausas somem)
+            var index = new Dictionary<long, int>();
+            var breaks = new List<int>();
+            foreach (var (a, b) in s.Ranges.OrderBy(x => x.from))
+            {
+                if (index.Count > 0) breaks.Add(index.Count);
+                for (long k = a; k <= Math.Max(a, b) && index.Count < 3600 * 3; k++) if (!index.ContainsKey(k)) index[k] = index.Count;
+            }
+            int n = Math.Max(2, index.Count);
+            const int smooth = 5;
+            var series = new List<(Row r, double[] v)>();
+            double maxV = 1;
+            foreach (var r in rows)
+            {
+                var raw = new double[n];
+                foreach (var kv in r.Series) if (index.TryGetValue(kv.Key, out var i)) raw[i] += kv.Value;
+                var v = new double[n];
+                double acc = 0;
+                for (int i = 0; i < n; i++) { acc += raw[i]; if (i >= smooth) acc -= raw[i - smooth]; v[i] = acc / Math.Min(smooth, i + 1); }
+                maxV = Math.Max(maxV, v.Max());
+                series.Add((r, v));
+            }
+
+            // legenda
+            int lx = 10;
+            foreach (var (r, _) in series)
+            {
+                var col = RowColor(r);
+                var name = _cfg.HideNames && !r.Me ? "•••" : r.Name;
+                var w = TextRenderer.MeasureText(name, _small).Width + 16;
+                if (lx + w > Width - 8) break;
+                using (var b = new SolidBrush(col)) g.FillRectangle(b, lx, y + 9, 10, 4);
+                DrawText(g, name, _small, _t.Text, new Rectangle(lx + 12, y + 2, w, 18), TextFormatFlags.Left);
+                lx += w + 6;
+            }
+
+            // grade e eixos
+            using (var p = new Pen(Color.FromArgb(_t.Light ? 50 : 40, _t.Dim)))
+                for (int i = 0; i <= 3; i++)
+                {
+                    int gy = area.Bottom - area.Height * i / 3;
+                    g.DrawLine(p, area.Left, gy, area.Right, gy);
+                    DrawText(g, Fmt(maxV * i / 3), _small, _t.Dim, new Rectangle(2, gy - 8, 48, 16), TextFormatFlags.Right);
+                }
+            foreach (var (frac, align) in new[] { (0.0, TextFormatFlags.Left), (0.5, TextFormatFlags.HorizontalCenter), (1.0, TextFormatFlags.Right) })
+            {
+                int gx = area.Left + (int)(area.Width * frac);
+                var label = Clock((n - 1) * frac);
+                DrawText(g, label, _small, _t.Dim, new Rectangle(gx - 40, area.Bottom + 2, 80, 16), frac == 0 ? TextFormatFlags.HorizontalCenter : frac == 1 ? TextFormatFlags.HorizontalCenter : align);
+            }
+
+            // separadores entre encontros
+            using (var p = new Pen(Color.FromArgb(120, _t.GoldLine)) { DashStyle = DashStyle.Dot })
+                foreach (var bk in breaks)
+                {
+                    float bx = area.Left + (float)area.Width * bk / Math.Max(1, n - 1);
+                    g.DrawLine(p, bx, area.Top, bx, area.Bottom);
+                }
+            // linhas
+            var oldSm = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            foreach (var (r, v) in Enumerable.Reverse(series))
+            {
+                var pts = new PointF[n];
+                for (int i = 0; i < n; i++)
+                    pts[i] = new PointF(area.Left + (float)area.Width * i / Math.Max(1, n - 1), area.Bottom - (float)(area.Height * v[i] / maxV));
+                using (var p = new Pen(RowColor(r), r.Me ? 2.5f : 1.6f)) if (pts.Length > 1) g.DrawLines(p, pts);
+            }
+            g.SmoothingMode = oldSm;
+            _tips.Add((area, L.F("{0} por segundo (média de 5 s) ao longo da luta", RateName())));
+        }
+
+        // ------------------------------------------------------------------ primeira execução e avisos
+
+        /// <summary>Aviso vindo do plugin (ex.: captura sem tráfego do jogo), com um botão de ação.</summary>
+        public string Warning { get; set; }
+        public string WarningButton { get; set; }
+        public Action WarningAction { get; set; }
+
+        private int DrawWarning(Graphics g, int y)
+        {
+            if (string.IsNullOrEmpty(Warning)) return y;
+            int h = ItemH + 6;
+            var r = new Rectangle(6, y + 2, Width - 12, h);
+            FillRound(g, r, 5, Color.FromArgb(_t.Light ? 40 : 70, _t.Danger), _t.Danger);
+            int bw = 0;
+            if (WarningAction != null && !string.IsNullOrEmpty(WarningButton))
+            {
+                bw = TextRenderer.MeasureText(WarningButton, _smallBold).Width + 14;
+                var br = new Rectangle(r.Right - bw - 4, r.Y + 3, bw, h - 6);
+                FillRound(g, br, 4, Hover(br) ? _t.Danger : Color.FromArgb(200, _t.Danger), Color.Empty);
+                DrawText(g, WarningButton, _smallBold, Color.White, br, TextFormatFlags.HorizontalCenter);
+                var act = WarningAction;
+                _hot.Add((br, act));
+            }
+            DrawText(g, "⚠ " + Warning, _small, _t.Text, new Rectangle(r.X + 8, r.Y, r.Width - bw - 16, h), TextFormatFlags.Left);
+            _tips.Add((r, Warning));
+            return y + h + 4;
+        }
+
+        /// <summary>Cartão de boas-vindas na primeira execução (some ao clicar em "Entendi").</summary>
+        private void DrawOnboarding(Graphics g, int y)
+        {
+            var card = new Rectangle(8, y + 6, Width - 16, Height - y - 14);
+            FillRound(g, card, 6, _t.Card, _t.CardBorder);
+            int cy = card.Y + 6;
+            DrawText(g, L.T("Bem-vindo! Dicas rápidas"), _title, _t.Light ? _t.Text : _t.HeaderText, new Rectangle(card.X + 12, cy, card.Width - 24, ItemH + 4), TextFormatFlags.Left);
+            cy += ItemH + 6;
+            var tips = new[]
+            {
+                L.T("Segure ALT para clicar no overlay; sem ALT os cliques vão para o jogo."),
+                L.T("Clique numa linha para ver o detalhe por skill; clique no cabeçalho de uma coluna para ordenar."),
+                L.T("≡ abre o menu: idioma, tema, colunas, esconder nomes e mais."),
+                L.T("Botões: copiar o resultado para o chat, ver o gráfico da luta e ■ Encerrar (guarda no histórico)."),
+            };
+            foreach (var tip in tips)
+            {
+                if (cy + DetailH > card.Bottom - ItemH - 8) break;
+                using (var b = new SolidBrush(_t.Gold)) g.FillEllipse(b, card.X + 14, cy + DetailH / 2 - 2, 5, 5);
+                DrawText(g, tip, _small, _t.Text, new Rectangle(card.X + 26, cy, card.Width - 38, DetailH), TextFormatFlags.Left);
+                cy += DetailH + 3;
+            }
+            var okText = L.T("Entendi");
+            var ok = new Rectangle(card.Right - TextRenderer.MeasureText(okText, _bold).Width - 30, card.Bottom - ItemH - 6, TextRenderer.MeasureText(okText, _bold).Width + 22, ItemH);
+            FillRound(g, ok, 6, Hover(ok) ? _t.ButtonHover : _t.Accent, _t.Accent);
+            DrawText(g, okText, _bold, Color.White, ok, TextFormatFlags.HorizontalCenter);
+            _hot.Add((ok, () => { _cfg.Onboarded = true; _saveCfg(); Invalidate(); }));
+        }
+
+        /// <summary>Dois retângulos sobrepostos (copiar).</summary>
+        private static void DrawCopyIcon(Graphics g, Rectangle r, Color c)
+        {
+            int u = Math.Max(3, r.Width / 5);
+            using (var p = new Pen(c, 1.4f))
+            {
+                g.DrawRectangle(p, r.X + u + 2, r.Y + u - 1, u * 2, u * 2 + 1);
+                g.DrawRectangle(p, r.X + u - 1, r.Y + u + 2, u * 2, u * 2 + 1);
+            }
+        }
+
+        /// <summary>Linha subindo (gráfico).</summary>
+        private static void DrawGraphIcon(Graphics g, Rectangle r, Color c)
+        {
+            var old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float x0 = r.X + 4, y0 = r.Bottom - 4, w = r.Width - 8, h = r.Height - 8;
+            using (var p = new Pen(c, 1.6f))
+            {
+                g.DrawLines(p, new[] { new PointF(x0, y0 - h * 0.2f), new PointF(x0 + w * 0.35f, y0 - h * 0.55f), new PointF(x0 + w * 0.6f, y0 - h * 0.35f), new PointF(x0 + w, y0 - h) });
+                g.DrawLine(p, x0, y0, x0 + w, y0);
+            }
+            g.SmoothingMode = old;
+        }
+
+        /// <summary>Três linhas (tabela).</summary>
+        private static void DrawTableIcon(Graphics g, Rectangle r, Color c)
+        {
+            using (var p = new Pen(c, 1.6f))
+                for (int i = 0; i < 3; i++)
+                {
+                    int yy = r.Y + 5 + i * (r.Height - 10) / 2;
+                    g.DrawLine(p, r.X + 4, yy, r.Right - 4, yy);
+                }
+        }
+
+        private string Arrow(string id) => _sortId == id ? (_sortAsc ? "▲ " : "▼ ") : "";
 
         private void Rename(string key, string current)
         {

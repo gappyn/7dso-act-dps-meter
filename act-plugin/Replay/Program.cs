@@ -103,6 +103,17 @@ internal static class Program
         Directory.CreateDirectory(dir);
         var cfg = SDSOrigin.Act.Settings.Load(dir);
         cfg.W = 460; cfg.H = 250; cfg.Opacity = 1; cfg.PerHero = perHero; cfg.Collapsed = false;
+        cfg.Onboarded = true; cfg.View = "table"; cfg.HideNames = false;
+        // ícone de teste (um círculo) para conferir o desenho de ícones reais
+        SDSOrigin.Act.Icons.Dir = Path.Combine(dir, "icones");
+        Directory.CreateDirectory(SDSOrigin.Act.Icons.Dir);
+        using (var bmp = new System.Drawing.Bitmap(64, 64))
+        using (var gg = System.Drawing.Graphics.FromImage(bmp))
+        {
+            gg.Clear(System.Drawing.Color.FromArgb(40, 60, 120));
+            gg.FillEllipse(System.Drawing.Brushes.Gold, 12, 12, 40, 40);
+            bmp.Save(Path.Combine(SDSOrigin.Act.Icons.Dir, "Lancelot.png"));
+        }
         if (combat.Current == null) return;
         using (var ov = new SDSOrigin.Act.Overlay(combat, cfg, () => { }))
         {
@@ -148,7 +159,30 @@ internal static class Program
                 ov.OpenPanel("menu"); Save("painel_menu");
                 ov.OpenPanel("none");
             }
+            // ---- v1.1: dicas, gráfico, ordenação, nomes escondidos, colunas, aviso, ícones, copiar
+            UseTheme("Jogo (escuro)");
+            cfg.Onboarded = false; Save("v11_dicas"); cfg.Onboarded = true;
+            cfg.View = "graph"; ov.Expanded = null; ov.Refresh2(); Save("v11_grafico");
+            cfg.PerHero = true; combat.PerHero = true; ov.Refresh2(); Save("v11_grafico_heroi");
+            cfg.View = "table"; ov.Refresh2(); Save("v11_tabela_heroi");
+            var realMe = combat.MyId; combat.MyId = null;                 // finge que todos são "outros" para ver o borrão
+            cfg.HideNames = true; ov.Refresh2(); Save("v11_nomes_escondidos");
+            combat.MyId = realMe;
+            Console.WriteLine("  copiar: " + ov.ParseText());
+            cfg.HideNames = false; cfg.PerHero = perHero; combat.PerHero = perHero;
+            ov.OpenPanel("columns"); Save("v11_painel_colunas"); ov.OpenPanel("none");
+            ov.Warning = "A captura não está recebendo nada do jogo (provável firewall)."; ov.WarningButton = "Liberar firewall"; ov.WarningAction = () => { };
+            ov.Refresh2(); Save("v11_aviso"); ov.Warning = null;
+            UseTheme("Jogo (claro)"); cfg.View = "graph"; ov.Refresh2(); Save("v11_grafico"); cfg.View = "table";
+
             combat.EndFight();
+            // histórico: grava e lê de volta
+            var store = new HistoryStore(Path.Combine(dir, "historico"));
+            store.Save(combat.History[0]);
+            var back = store.Load()[0];
+            Console.WriteLine($"  histórico: original dano {combat.History[0].Players.Values.Sum(a => a.Damage.Total):N0} / {combat.History[0].Segments.Count} enc. " +
+                              $"-> lido dano {back.Players.Values.Sum(a => a.Damage.Total):N0} / {back.Segments.Count} enc., título '{back.Title}', " +
+                              $"linha do tempo {back.Players.Values.Sum(a => a.DamageTl.Count)} s");
             foreach (var th in themes)
             {
                 UseTheme(th);

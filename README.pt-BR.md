@@ -16,7 +16,9 @@ Plugin para o **Advanced Combat Tracker (ACT)** que mostra dano, cura e dano rec
 - Lê **passivamente** o tráfego de rede do jogo (não mexe no processo, memória ou arquivos do jogo).
 - Captura nativa do Windows (**raw socket**, não instala nada); o **Npcap** é opcional e usado automaticamente se o modo nativo falhar.
 - Decodifica os golpes, separa por jogador/herói/skill e envia ao ACT e ao overlay.
-- Abas **DPS / HEAL / TANK**, encontros por tempo sem dano, histórico de lutas e temas **Jogo (escuro)**, **Jogo (claro)** e **Clássico**.
+- Abas **DPS / HEAL / TANK**, encontros por tempo sem dano, histórico de lutas (mantido ao reiniciar o ACT) e temas **Jogo (escuro)**, **Jogo (claro)** e **Clássico**.
+- Copiar o resultado para o chat/Discord, esconder nomes dos outros, escolher/ordenar colunas e ordenar clicando no cabeçalho, DPS dos últimos 10 s e gráfico da luta por segundo.
+- Ícones dos heróis: coloque suas próprias imagens (ex. `Lancelot.png`) na pasta de ícones (Menu › Pasta de ícones); sem elas o overlay mostra as iniciais.
 
 ## Uso rápido
 1. Instale o ACT e rode-o **como administrador** (necessário para a captura).

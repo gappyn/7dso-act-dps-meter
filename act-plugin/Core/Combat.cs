@@ -33,6 +33,26 @@ namespace SDSOrigin.Core
         public readonly Dictionary<string, Stat> HealBy = new Dictionary<string, Stat>();
         public readonly Dictionary<string, Stat> TakenFrom = new Dictionary<string, Stat>();  // "Monstro: skill"
         public readonly Dictionary<string, long> HeroDamage = new Dictionary<string, long>();
+        // linha do tempo: valor por segundo (chave = segundo absoluto, DateTime.Ticks / TicksPerSecond)
+        public readonly Dictionary<long, long> DamageTl = new Dictionary<long, long>();
+        public readonly Dictionary<long, long> HealTl = new Dictionary<long, long>();
+        public readonly Dictionary<long, long> TakenTl = new Dictionary<long, long>();
+
+        public static long Sec(DateTime t) => t.Ticks / TimeSpan.TicksPerSecond;
+
+        internal static void Tick(Dictionary<long, long> tl, DateTime t, long v)
+        {
+            var k = Sec(t);
+            tl[k] = (tl.TryGetValue(k, out var old) ? old : 0) + v;
+        }
+
+        /// <summary>Média por segundo nos últimos <paramref name="window"/> segundos até <paramref name="until"/>.</summary>
+        public static double Recent(Dictionary<long, long> tl, DateTime until, int window)
+        {
+            long end = Sec(until), sum = 0;
+            for (long k = end - window + 1; k <= end; k++) if (tl.TryGetValue(k, out var v)) sum += v;
+            return (double)sum / window;
+        }
 
         public string Hero;          // só nas linhas por herói
         public string MainHero => Hero ?? (HeroDamage.Count == 0 ? null : HeroDamage.OrderByDescending(kv => kv.Value).First().Key);
@@ -108,6 +128,8 @@ namespace SDSOrigin.Core
         public Fight Current;
         public readonly List<Fight> History = new List<Fight>();     // mais recente primeiro
         public int HistoryMax = 30;
+        /// <summary>Chamado quando uma luta é encerrada (para gravar no disco).</summary>
+        public event Action<Fight> FightEnded;
         public readonly Dictionary<string, string> Renames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private readonly Dictionary<long, string> _roster = new Dictionary<long, string>();
@@ -148,6 +170,8 @@ namespace SDSOrigin.Core
             foreach (var (a, b) in new[] { (dst.DamageBy, src.DamageBy), (dst.HealBy, src.HealBy), (dst.TakenFrom, src.TakenFrom) })
                 foreach (var kv in b) Add(Actor.Get(a, kv.Key), kv.Value);
             foreach (var kv in src.HeroDamage) dst.HeroDamage[kv.Key] = (dst.HeroDamage.TryGetValue(kv.Key, out var v) ? v : 0) + kv.Value;
+            foreach (var (tlTo, tlFrom) in new[] { (dst.DamageTl, src.DamageTl), (dst.HealTl, src.HealTl), (dst.TakenTl, src.TakenTl) })
+                foreach (var kv in tlFrom) tlTo[kv.Key] = (tlTo.TryGetValue(kv.Key, out var t0) ? t0 : 0) + kv.Value;
         }
 
         private static void Add(Stat a, Stat b)
@@ -249,6 +273,7 @@ namespace SDSOrigin.Core
                     {
                         foreach (var v in c.Pieces) { a.Damage.Add(v, h.Critical, c.Ability); Actor.Get(a.DamageBy, c.Ability).Add(v, h.Critical, c.Ability); }
                         a.HeroDamage[sk.Hero] = (a.HeroDamage.TryGetValue(sk.Hero, out var hd) ? hd : 0) + h.Damage;
+                        Actor.Tick(a.DamageTl, h.Time, h.Damage);
                     }
                     foreach (var f in Targets())
                     {
@@ -265,7 +290,10 @@ namespace SDSOrigin.Core
                     c.Victim = PlayerName(h.Target);
                     c.Ability = sk.ToString();
                     foreach (var a in Both(name, atk, c.Hero))
+                    {
                         foreach (var v in c.Pieces) { a.Healing.Add(v, h.Critical, c.Ability); Actor.Get(a.HealBy, c.Ability).Add(v, h.Critical, c.Ability); }
+                        Actor.Tick(a.HealTl, h.Time, h.Damage);
+                    }
                     break;
                 }
                 case HitKind.Taken:
@@ -281,6 +309,7 @@ namespace SDSOrigin.Core
                     {
                         foreach (var v in c.Pieces) { a.Taken.Add(v, h.Critical, c.Ability, h.Block); Actor.Get(a.TakenFrom, c.Ability).Add(v, h.Critical, c.Ability, h.Block); }
                         if (h.HpAfter == 0 && h.Damage > 0) a.Deaths++;
+                        Actor.Tick(a.TakenTl, h.Time, h.Damage);
                     }
                     break;
                 }
@@ -347,6 +376,7 @@ namespace SDSOrigin.Core
                 {
                     History.Insert(0, Current);
                     if (History.Count > HistoryMax) History.RemoveAt(History.Count - 1);
+                    FightEnded?.Invoke(Current);
                 }
             }
             Current = null;

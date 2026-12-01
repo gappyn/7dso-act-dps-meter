@@ -16,7 +16,9 @@ Plugin for **Advanced Combat Tracker (ACT)** that shows damage, healing and dama
 - **Passively** reads the game's network traffic (it never touches the game's process, memory or files).
 - Uses Windows' built-in capture (**raw socket**, nothing to install); **Npcap** is optional and used automatically if the built-in mode fails.
 - Decodes the hits, splits them by player/hero/skill and sends them to ACT and the overlay.
-- **DPS / HEAL / TANK** tabs, encounters split by time without dealing damage, fight history, and **Game (dark)**, **Game (light)** and **Classic** themes. English and Portuguese.
+- **DPS / HEAL / TANK** tabs, encounters split by time without dealing damage, fight history (kept after restarting ACT), and **Game (dark)**, **Game (light)** and **Classic** themes. English and Portuguese.
+- Copy the result to chat/Discord, hide other players' names, pick/reorder columns and sort by clicking a header, 10 s DPS and a per-second fight graph.
+- Hero icons: put your own images (e.g. `Lancelot.png`) in the icons folder (Menu › Hero icons folder); without them the overlay shows initials.
 
 ## Quick start
 1. Install ACT and run it **as administrator** (needed for the capture).

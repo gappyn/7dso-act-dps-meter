@@ -29,6 +29,8 @@ namespace SDSOrigin.Act
         private Combat _combat;
         private Overlay _overlay;
         private IPacketSource _capture;
+        private HistoryStore _history;
+        private int _loadedFights;
         private DateTime _captureStarted;
         private bool _fellBack, _warnedFirewall;
         private static readonly string[] CaptureModes = { "Automático", "Raw Socket", "Npcap" };
@@ -54,6 +56,17 @@ namespace SDSOrigin.Act
             _combat = new Combat { MyName = MyShownName(), PerHero = _cfg.PerHero, Idle = TimeSpan.FromSeconds(_cfg.IdleSeconds) };
             foreach (var kv in _cfg.Renames) _combat.Renames[kv.Key] = kv.Value;
             if (long.TryParse(_cfg.MyActorId, out var savedMe)) _combat.OnMe(savedMe);
+
+            Icons.Dir = Path.Combine(dir, "SDSOrigin.icons");
+            _history = new HistoryStore(Path.Combine(dir, "SDSOrigin.history"));
+            try
+            {
+                var saved = _history.Load();
+                lock (_combat.Sync) _combat.History.AddRange(saved);
+                _loadedFights = saved.Count;
+            }
+            catch (Exception) { }
+            _combat.FightEnded += f => _history.Save(f);
 
             pluginScreenSpace.Text = "7DS Origin";
             BuildUi();
@@ -85,12 +98,14 @@ namespace SDSOrigin.Act
                 ActGlobals.oFormActMain.ChangeZone(Zone);
                 ActGlobals.oFormActMain.BeforeLogLineRead += OnLogLine;
                 _pluginLabel.Text = L.T("7DS Origin: escutando");
+                if (_loadedFights > 0) Write(L.F("Histórico: {0} lutas carregadas do disco.", _loadedFights));
                 Write(L.T("pronto. Ctrl+Shift+M mostra/esconde o overlay; segure ALT para clicar no overlay (Ctrl+Shift+L troca o modo)."));
             }
             catch (Exception ex)
             {
                 _pluginLabel.Text = L.T("7DS Origin: erro");
                 Write(L.F("ERRO: {0}", ex.Message));
+                _overlay.Warning = ex.Message;
             }
 
             _uiTimer.Tick += (s, e) => RefreshStatus();
@@ -168,6 +183,7 @@ namespace SDSOrigin.Act
         /// <summary>Raw socket aberto mas sem nada do jogo: quase sempre é o Firewall do Windows.</summary>
         private void CheckCaptureHealth()
         {
+            if (_capture != null && _capture.GamePackets > 0 && _overlay.Warning != null) _overlay.Warning = null;   // voltou a receber
             if (!(_capture is RawSocketCapture raw) || raw.GamePackets > 0) return;
             if ((DateTime.Now - _captureStarted).TotalSeconds < 30 || !GameRunning()) return;
             if (_cfg.CaptureMode == "Automático" && !_fellBack && NpcapCapture.IsInstalled)
@@ -180,6 +196,9 @@ namespace SDSOrigin.Act
             else if (!_warnedFirewall)
             {
                 _warnedFirewall = true;
+                _overlay.Warning = L.T("A captura não está recebendo nada do jogo (provável firewall).");
+                _overlay.WarningButton = L.T("Liberar firewall");
+                _overlay.WarningAction = AllowFirewall;
                 Write(L.T("raw socket não recebeu nada do jogo em 30 s. Clique em 'Liberar ACT no firewall' ou instale o Npcap."));
             }
         }
@@ -203,6 +222,7 @@ namespace SDSOrigin.Act
                 { Verb = "runas", UseShellExecute = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden };
                 using (var p = System.Diagnostics.Process.Start(psi)) p?.WaitForExit(15000);
                 Write(L.F("regra do firewall criada para {0}. Reiniciando a captura.", exe));
+                _overlay.Warning = null;
                 StartCapture(_cfg.CaptureMode);
             }
             catch (Exception ex) { Write("firewall: " + ex.Message); }
