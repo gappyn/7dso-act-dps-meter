@@ -10,6 +10,7 @@ Plugin para o **Advanced Combat Tracker (ACT)** que mostra dano, cura e dano rec
 - Atualizações do jogo podem quebrar o plugin a qualquer momento.
 - Nomes de outros jogadores fora de dungeon não são enviados pelo jogo e aparecem como "Jogador 1234".
 - Não use o plugin para expor ou constranger outros jogadores.
+- Ferramentas de IA foram usadas no desenvolvimento deste projeto.
 
 ## Como funciona
 - Lê **passivamente** o tráfego de rede do jogo (não mexe no processo, memória ou arquivos do jogo).

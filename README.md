@@ -10,6 +10,7 @@ Plugin for **Advanced Combat Tracker (ACT)** that shows damage, healing and dama
 - Game updates can break the plugin at any time.
 - The game does not send other players' names outside dungeons, so they show as "Player 1234".
 - Don't use the plugin to expose or shame other players.
+- AI tools were used in the development of this project.
 
 ## How it works
 - **Passively** reads the game's network traffic (it never touches the game's process, memory or files).
