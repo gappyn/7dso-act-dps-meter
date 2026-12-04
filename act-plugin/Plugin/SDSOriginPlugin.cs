@@ -12,7 +12,7 @@ namespace SDSOrigin.Act
 {
     /// <summary>
     /// Plugin do ACT para Seven Deadly Sins: Origin.
-    /// Captura passiva (raw socket do Windows ou Npcap) -> decodifica -> modelo de lutas -> ACT + overlay.
+    /// Captura passiva (pktmon do Windows) -> decodifica -> modelo de lutas -> ACT + overlay.
     /// </summary>
     public sealed class SDSOriginPlugin : UserControl, IActPluginV1
     {
@@ -23,7 +23,7 @@ namespace SDSOrigin.Act
         private CheckBox _showOverlay, _perHero, _locked, _clickThrough, _feedAct;
         private NumericUpDown _idle;
         private TrackBar _opacity;
-        private ComboBox _theme, _captureMode, _language;
+        private ComboBox _theme, _language;
 
         private Settings _cfg;
         private Combat _combat;
@@ -32,8 +32,7 @@ namespace SDSOrigin.Act
         private HistoryStore _history;
         private int _loadedFights;
         private DateTime _captureStarted;
-        private bool _fellBack, _warnedFirewall;
-        private static readonly string[] CaptureModes = { "Automático", "Raw Socket", "Npcap" };
+        private bool _warnedNoGame;
         private Engine _engine;
         private Thread _worker;
         private volatile bool _running;
@@ -94,7 +93,7 @@ namespace SDSOrigin.Act
             _worker.Start();
             try
             {
-                StartCapture(_cfg.CaptureMode);
+                StartCapture();
                 ActGlobals.oFormActMain.ChangeZone(Zone);
                 ActGlobals.oFormActMain.BeforeLogLineRead += OnLogLine;
                 _pluginLabel.Text = L.T("7DS Origin: escutando");
@@ -131,41 +130,22 @@ namespace SDSOrigin.Act
 
         // ---------------------------------------------------------------- captura
 
-        /// <summary>
-        /// Automático: raw socket do Windows (sem instalar nada); se ele falhar ou não receber
-        /// nada do jogo em 30 s, troca para o Npcap (se instalado). Raw Socket / Npcap: só o modo escolhido.
-        /// </summary>
-        private void StartCapture(string mode)
+        /// <summary>Captura pelo pktmon do Windows (vê antes do firewall, não instala nada; ACT de 64 bits).</summary>
+        private void StartCapture()
         {
             StopCapture();
-            _fellBack = false; _warnedFirewall = false;
-            if (mode == "Npcap") { StartNpcap(); return; }
-            try
-            {
-                var raw = new RawSocketCapture();
-                Hook(raw);
-                raw.Start();
-                _capture = raw;
-                _captureStarted = DateTime.Now;
-                Write(L.T("captura: Raw Socket do Windows (não precisa do Npcap)"));
-            }
+            _warnedNoGame = false;
+            var p = new PktmonCapture();
+            Hook(p);
+            try { p.Start(); }
             catch (Exception ex)
             {
-                Write(L.F("raw socket falhou: {0}", ex.Message));
-                if (mode == "Automático" && NpcapCapture.IsInstalled) { _fellBack = true; StartNpcap(); }
-                else throw new InvalidOperationException(L.T("captura não iniciou. Rode o ACT como administrador") +
-                                                         L.T(NpcapCapture.IsInstalled ? " ou use o modo Npcap." : " ou instale o Npcap (npcap.com)."));
+                p.Dispose();
+                throw new InvalidOperationException(L.F("captura não iniciou: {0} Rode o ACT de 64 bits como administrador.", ex.Message));
             }
-        }
-
-        private void StartNpcap()
-        {
-            var n = new NpcapCapture();
-            Hook(n);
-            n.Start();
-            _capture = n;
+            _capture = p;
             _captureStarted = DateTime.Now;
-            Write(L.T("captura: Npcap"));
+            Write(L.T("captura: pktmon do Windows (antes do firewall, não instala nada)"));
         }
 
         private void Hook(IPacketSource src)
@@ -180,52 +160,23 @@ namespace SDSOrigin.Act
             _capture = null;
         }
 
-        /// <summary>Raw socket aberto mas sem nada do jogo: quase sempre é o Firewall do Windows.</summary>
+        /// <summary>Jogo aberto e nada dele em 30 s: avisa no overlay e oferece reiniciar a captura.</summary>
         private void CheckCaptureHealth()
         {
             if (_capture != null && _capture.GamePackets > 0 && _overlay.Warning != null) _overlay.Warning = null;   // voltou a receber
-            if (!(_capture is RawSocketCapture raw) || raw.GamePackets > 0) return;
+            if (_capture == null || _capture.GamePackets > 0 || _warnedNoGame) return;
             if ((DateTime.Now - _captureStarted).TotalSeconds < 30 || !GameRunning()) return;
-            if (_cfg.CaptureMode == "Automático" && !_fellBack && NpcapCapture.IsInstalled)
-            {
-                Write(L.T("raw socket não recebeu nada do jogo em 30 s (provável firewall); trocando para Npcap."));
-                _fellBack = true;
-                StopCapture();
-                try { StartNpcap(); } catch (Exception ex) { Write("Npcap: " + ex.Message); }
-            }
-            else if (!_warnedFirewall)
-            {
-                _warnedFirewall = true;
-                _overlay.Warning = L.T("A captura não está recebendo nada do jogo (provável firewall).");
-                _overlay.WarningButton = L.T("Liberar firewall");
-                _overlay.WarningAction = AllowFirewall;
-                Write(L.T("raw socket não recebeu nada do jogo em 30 s. Clique em 'Liberar ACT no firewall' ou instale o Npcap."));
-            }
+            _warnedNoGame = true;
+            _overlay.Warning = L.T("A captura não está recebendo nada do jogo.");
+            _overlay.WarningButton = L.T("Reiniciar captura");
+            _overlay.WarningAction = () => { _overlay.Warning = null; try { StartCapture(); } catch (Exception ex) { Write(L.F("ERRO: {0}", ex.Message)); } };
+            Write(L.T("o pktmon não recebeu nada do jogo em 30 s."));
         }
 
         private static bool GameRunning()
         {
             try { return System.Diagnostics.Process.GetProcessesByName("SevenDeadlySins_Origin-Win64-Shipping").Length > 0; }
             catch { return false; }
-        }
-
-        /// <summary>Cria (ou recria) a regra de entrada do ACT no Firewall do Windows.</summary>
-        private void AllowFirewall()
-        {
-            try
-            {
-                var exe = Application.ExecutablePath;
-                const string rule = "ACT 7DS Origin";
-                var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe",
-                    $"/c netsh advfirewall firewall delete rule name=\"{rule}\" >nul & " +
-                    $"netsh advfirewall firewall add rule name=\"{rule}\" dir=in action=allow program=\"{exe}\" enable=yes")
-                { Verb = "runas", UseShellExecute = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden };
-                using (var p = System.Diagnostics.Process.Start(psi)) p?.WaitForExit(15000);
-                Write(L.F("regra do firewall criada para {0}. Reiniciando a captura.", exe));
-                _overlay.Warning = null;
-                StartCapture(_cfg.CaptureMode);
-            }
-            catch (Exception ex) { Write("firewall: " + ex.Message); }
         }
 
         public void DeInitPlugin()
@@ -347,20 +298,10 @@ namespace SDSOrigin.Act
 
             var capRow = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
             capRow.Controls.Add(new Label { Text = L.T("Captura:"), AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-            _captureMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
-            _captureMode.Items.AddRange(CaptureModes.Select(L.T).ToArray());
-            _captureMode.SelectedIndex = Math.Max(0, Array.IndexOf(CaptureModes, _cfg.CaptureMode));
-            _captureMode.SelectedIndexChanged += (s, e) =>
-            {
-                if (_loadingUi || _captureMode.SelectedIndex < 0) return;
-                _cfg.CaptureMode = CaptureModes[_captureMode.SelectedIndex];
-                _cfg.Save();
-                try { StartCapture(_cfg.CaptureMode); } catch (Exception ex) { Write(L.F("ERRO: {0}", ex.Message)); }
-            };
-            capRow.Controls.Add(_captureMode);
-            var fw = new Button { Text = L.T("Liberar ACT no firewall"), AutoSize = true };
-            fw.Click += (s, e) => AllowFirewall();
-            capRow.Controls.Add(fw);
+            capRow.Controls.Add(new Label { Text = L.T("pktmon do Windows"), AutoSize = true, Margin = new Padding(0, 6, 8, 0) });
+            var restart = new Button { Text = L.T("Reiniciar captura"), AutoSize = true };
+            restart.Click += (s, e) => { try { StartCapture(); } catch (Exception ex) { Write(L.F("ERRO: {0}", ex.Message)); } };
+            capRow.Controls.Add(restart);
             panel.Controls.Add(capRow);
 
             var btnRow = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };

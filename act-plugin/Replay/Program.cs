@@ -11,8 +11,10 @@ internal static class Program
     {
         bool perHero = args.Contains("--por-heroi");
         if (args.Contains("--pt")) L.Language = "Português";
-        var rawAt = Array.IndexOf(args, "--raw");
-        if (rawAt >= 0) return LiveRaw(rawAt + 1 < args.Length && int.TryParse(args[rawAt + 1], out var secs) ? secs : 30);
+        var liveAt = Array.IndexOf(args, "--ao-vivo");
+        if (liveAt >= 0) return Live(liveAt + 1 < args.Length && int.TryParse(args[liveAt + 1], out var secs) ? secs : 30);
+        var pkAt = Array.IndexOf(args, "--pktmon-teste");
+        if (pkAt >= 0) return PktmonTest(pkAt + 1 < args.Length && int.TryParse(args[pkAt + 1], out var s2) ? s2 : 6);
         var pngAt = Array.IndexOf(args, "--png");
         var files = args.Where((a, i) => !a.StartsWith("--") && i != pngAt + 1).ToList();
         if (files.Count == 0) { Console.WriteLine("uso: Replay [--por-heroi] <captura.pcap> ..."); return 1; }
@@ -66,8 +68,29 @@ internal static class Program
         return 0;
     }
 
-    /// <summary>Teste ao vivo da captura nativa (raw socket, sem Npcap). Precisa de administrador.</summary>
-    private static int LiveRaw(int secs)
+    /// <summary>Testa a fonte pktmon com qualquer TCP (sem o jogo): conta pacotes, fluxos e bytes por alguns segundos.</summary>
+    private static int PktmonTest(int secs)
+    {
+        long n = 0, bytes = 0, max = 0; var flows = new System.Collections.Generic.HashSet<string>();
+        using (var p = new PktmonCapture((sp, dp) => true))
+        {
+            p.Log += s => Console.WriteLine("  [pktmon] " + s);
+            p.Ip4Packet += (t, ip) =>
+            {
+                n++; bytes += ip.Length; if (ip.Length > max) max = ip.Length;
+                int ihl = (ip[0] & 15) * 4;
+                lock (flows) flows.Add($"{ip[12]}.{ip[13]}.{ip[14]}.{ip[15]}:{(ip[ihl] << 8) | ip[ihl + 1]}>{ip[16]}.{ip[17]}.{ip[18]}.{ip[19]}:{(ip[ihl + 2] << 8) | ip[ihl + 3]}");
+            };
+            p.Start();
+            Console.WriteLine($"escutando {secs}s: {p.Describe} ({IntPtr.Size * 8} bits)");
+            System.Threading.Thread.Sleep(secs * 1000);
+            Console.WriteLine($"resultado: {n} pacotes TCP, {flows.Count} fluxos, {bytes:N0} bytes, maior {max}");
+        }
+        return n > 0 ? 0 : 3;
+    }
+
+    /// <summary>Teste ao vivo com o jogo pelo pktmon (precisa de administrador).</summary>
+    private static int Live(int secs)
     {
         var eng = new Engine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                                           "Advanced Combat Tracker", "Config", "SDSOrigin.key"));
@@ -78,7 +101,7 @@ internal static class Program
         eng.MeIdentified += combat.OnMe;
         int hits = 0;
         eng.HitDecoded += h => { hits++; combat.Apply(h); };
-        using (var raw = new RawSocketCapture())
+        using (var raw = new PktmonCapture())
         {
             raw.Log += s => Console.WriteLine("  [raw] " + s);
             raw.Ip4Packet += (t, ip) => q.Add((t, ip));
@@ -171,7 +194,7 @@ internal static class Program
             Console.WriteLine("  copiar: " + ov.ParseText());
             cfg.HideNames = false; cfg.PerHero = perHero; combat.PerHero = perHero;
             ov.OpenPanel("columns"); Save("v11_painel_colunas"); ov.OpenPanel("none");
-            ov.Warning = "A captura não está recebendo nada do jogo (provável firewall)."; ov.WarningButton = "Liberar firewall"; ov.WarningAction = () => { };
+            ov.Warning = "A captura não está recebendo nada do jogo."; ov.WarningButton = "Reiniciar captura"; ov.WarningAction = () => { };
             ov.Refresh2(); Save("v11_aviso"); ov.Warning = null;
             UseTheme("Jogo (claro)"); cfg.View = "graph"; ov.Refresh2(); Save("v11_grafico"); cfg.View = "table";
 

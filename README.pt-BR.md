@@ -14,7 +14,7 @@ Plugin para o **Advanced Combat Tracker (ACT)** que mostra dano, cura e dano rec
 
 ## Como funciona
 - Lê **passivamente** o tráfego de rede do jogo (não mexe no processo, memória ou arquivos do jogo).
-- Captura nativa do Windows (**raw socket**, não instala nada); o **Npcap** é opcional e usado automaticamente se o modo nativo falhar.
+- Captura pelo **pktmon**, o monitor de pacotes que já vem no Windows 10 (2004+) e 11: vê o tráfego **antes do firewall** e não instala nada (ACT de 64 bits).
 - Decodifica os golpes, separa por jogador/herói/skill e envia ao ACT e ao overlay.
 - Abas **DPS / HEAL / TANK**, encontros por tempo sem dano, histórico de lutas (mantido ao reiniciar o ACT) e temas **Jogo (escuro)**, **Jogo (claro)** e **Clássico**.
 - Copiar o resultado para o chat/Discord, esconder nomes dos outros, escolher/ordenar colunas e ordenar clicando no cabeçalho, DPS dos últimos 10 s e gráfico da luta por segundo.
@@ -23,7 +23,8 @@ Plugin para o **Advanced Combat Tracker (ACT)** que mostra dano, cura e dano rec
 ## Uso rápido
 1. Instale o ACT e rode-o **como administrador** (necessário para a captura).
 2. ACT › Plugins › adicione `SDSOriginPlugin.dll`.
-   - Se não aparecer nada do jogo: aba **7DS Origin** › **Liberar ACT no firewall**, ou instale o [Npcap](https://npcap.com) (opcional).
+   - Use o `Advanced Combat Tracker.exe` (64 bits), não o `ACTx86.exe`: o pktmon só existe em 64 bits.
+   - Se não aparecer nada do jogo: aba **7DS Origin** › **Reiniciar captura**.
 3. Jogue em modo janela/tela cheia sem bordas. **Segure ALT** para clicar no overlay; **Ctrl+Shift+M** mostra/esconde.
 
 ## Estrutura

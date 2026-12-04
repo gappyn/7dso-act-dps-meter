@@ -14,7 +14,7 @@ Plugin for **Advanced Combat Tracker (ACT)** that shows damage, healing and dama
 
 ## How it works
 - **Passively** reads the game's network traffic (it never touches the game's process, memory or files).
-- Uses Windows' built-in capture (**raw socket**, nothing to install); **Npcap** is optional and used automatically if the built-in mode fails.
+- Captures with **pktmon**, the packet monitor built into Windows 10 (2004+) and 11: it sees the traffic **before the firewall** and needs nothing installed (64-bit ACT).
 - Decodes the hits, splits them by player/hero/skill and sends them to ACT and the overlay.
 - **DPS / HEAL / TANK** tabs, encounters split by time without dealing damage, fight history (kept after restarting ACT), and **Game (dark)**, **Game (light)** and **Classic** themes. English and Portuguese.
 - Copy the result to chat/Discord, hide other players' names, pick/reorder columns and sort by clicking a header, 10 s DPS and a per-second fight graph.
@@ -23,7 +23,8 @@ Plugin for **Advanced Combat Tracker (ACT)** that shows damage, healing and dama
 ## Quick start
 1. Install ACT and run it **as administrator** (needed for the capture).
 2. ACT › Plugins › add `SDSOriginPlugin.dll`.
-   - If nothing from the game shows up: **7DS Origin** tab › **Allow ACT in firewall**, or install [Npcap](https://npcap.com) (optional).
+   - Use `Advanced Combat Tracker.exe` (64-bit), not `ACTx86.exe`: pktmon only exists in 64-bit.
+   - If nothing from the game shows up: **7DS Origin** tab › **Restart capture**.
 3. Play in windowed or borderless fullscreen. **Hold ALT** to click the overlay; **Ctrl+Shift+M** shows/hides it.
 
 ## Layout

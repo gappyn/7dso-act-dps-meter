@@ -22,7 +22,6 @@ namespace SDSOrigin.Act
         public bool HideNames, Onboarded;          // esconder nomes dos outros; dicas de primeiro uso já vistas
         public string View = "table";              // table | graph
         public string ColsDPS = "", ColsHEAL = "", ColsTANK = "";   // colunas escolhidas por aba (vazio = padrão)
-        public string CaptureMode = "Automático";      // Automático | Raw Socket | Npcap                   // tamanho do texto em %
         public Dictionary<string, string> Renames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private string _path, _namesPath;
