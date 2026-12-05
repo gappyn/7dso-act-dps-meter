@@ -30,8 +30,21 @@ namespace SDSOrigin.Core
             if (i + Header > end) return false;
             int n = (b[i] << 8) | b[i + 1];
             int body = (b[i + 17] << 8) | b[i + 18];
-            return n >= 13 && body == n - 13;
+            if (n >= 13 && body == n - 13) return true;
+            // cabeçalho estendido (23 bytes: 4 zeros antes do tamanho do corpo), nas respostas Result* (10033, 10220...).
+            // Sem isto o corte pulava a mensagem byte a byte e podia casar um tamanho falso, engolindo outras mensagens.
+            return i + 23 <= end && n >= 17 && b[i + 17] == 0 && b[i + 18] == 0 && b[i + 19] == 0 && b[i + 20] == 0
+                   && ((b[i + 21] << 8) | b[i + 22]) == n - 17;
         }
+
+        /// <summary>Cabeçalho de 23 bytes: a cifra começa no byte 23 e conta a posição como se fossem 19 (−4).</summary>
+        public static bool Extended(byte[] m) =>
+            m.Length >= 23 && m[17] == 0 && m[18] == 0 && m[19] == 0 && m[20] == 0 && ((m[21] << 8) | m[22]) + 6 + 17 == m.Length;
+
+        /// <summary>Tabela XOR do jogo: fixa e igual em todas as sessões (meter/protocolo/tabela_xor.bin).
+        /// A aprendida do tráfego fica de reserva para depois de um patch.</summary>
+        public static readonly byte[] DefaultTable = Convert.FromBase64String(
+            "t6dwkvVn5aiLMyfDglX3lOk0t2LrstmhXxUskdrbsNjIOmCqKF3FuxWYx/xNah0SBlrJOftMVXQdYFvvSUYJCJLObqFbLZj8wuQ4sDgn6YxCfRlpx7+OnlpAtKtR6ALjLSrygnPrf//PoWSqMbzmgql4J9VbzGf0O8Hjo7ElZNtClsmru+K1NjMT19Xx7HbkVx+92ZXiIEjM6GdcZyRdVLGTGK2tAuy7RB3GismNfoDYTPXoTu8pWwhXdc1rsqteW8QUA63hcK/V5Z84NOtO++cmLLSFdH3iJUM1O7ICjVnyJVM8tK5mn54v+fvpE8Wp1BeDZ0lFe4qJm1Y7O7+YXQ==");
     }
 
     /// <summary>Remonta um sentido de uma conexão TCP e corta em mensagens.</summary>
@@ -130,8 +143,8 @@ namespace SDSOrigin.Core
         public void Observe(byte[] m)
         {
             if (m.Length <= Msg.Header + 2) return;
-            int k = m[16];
-            for (int pos = Msg.Header; pos < m.Length; pos++) _counts[(k + pos) & 0xFF, m[pos]]++;
+            int k = m[16], start = Msg.Extended(m) ? 23 : Msg.Header, d = start - Msg.Header;
+            for (int pos = start; pos < m.Length; pos++) _counts[(k + pos - d) & 0xFF, m[pos]]++;
             Messages++;
         }
 
@@ -150,8 +163,8 @@ namespace SDSOrigin.Core
         public static byte[] Decrypt(byte[] m, byte[] table)
         {
             var d = (byte[])m.Clone();
-            int k = m[16];
-            for (int pos = Msg.Header; pos < d.Length; pos++) d[pos] ^= table[(k + pos) & 0xFF];
+            int k = m[16], start = Msg.Extended(m) ? 23 : Msg.Header, sh = start - Msg.Header;
+            for (int pos = start; pos < d.Length; pos++) d[pos] ^= table[(k + pos - sh) & 0xFF];
             return d;
         }
     }

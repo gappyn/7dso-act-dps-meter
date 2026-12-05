@@ -15,6 +15,8 @@ namespace SDSOrigin.Core
         public event Action<Spawn> Spawned;
         public event Action<Dictionary<long, string>> RosterDecoded;
         public event Action<long> MeIdentified;
+        /// <summary>10062: (ator, propriedade, valor). Propriedade 0 = HP atual.</summary>
+        public event Action<long, int, long> PropertyChanged;
         public event Action<string> Log;
 
         public string KeyFile { get; set; }
@@ -29,9 +31,12 @@ namespace SDSOrigin.Core
         private readonly KeyLearner _learner = new KeyLearner();
         // mensagens que interessam e chegaram antes da chave: processadas em ordem depois
         private readonly List<(DateTime t, byte[] m, bool s2c)> _pending = new List<(DateTime, byte[], bool)>();
-        private readonly Dictionary<int, bool> _myCasts = new Dictionary<int, bool>();
+        // id do uso -> skill. O id é um contador pequeno (48, 49...) que se repete nos golpes de monstros e do boneco:
+        // só vale quando a skill também bate (sessao-20261205-055830: o boneco era tomado por você)
+        private readonly Dictionary<int, string> _myCasts = new Dictionary<int, string>();
         private int _failsWithTable;
         private bool _savedTable;
+        private byte[] _saved;          // chave gravada em disco: reserva se a tabela fixa do jogo falhar (patch)
 
         public Engine(string keyFile = null)
         {
@@ -39,8 +44,10 @@ namespace SDSOrigin.Core
             if (keyFile != null && File.Exists(keyFile))
             {
                 var t = File.ReadAllBytes(keyFile);
-                if (t.Length == 256) { Table = t; _savedTable = true; }
+                if (t.Length == 256 && !t.SequenceEqual(Msg.DefaultTable)) _saved = t;
             }
+            Table = Msg.DefaultTable;       // tabela fixa do jogo: decodifica desde o primeiro pacote
+            _savedTable = true;
         }
 
         public void Feed(DateTime time, byte[] ip)
@@ -73,7 +80,7 @@ namespace SDSOrigin.Core
         private static bool IsImpact(ushort id) => id == Msg.Impact || id == Msg.ObjImpact || id == Msg.ObjImpactList;
 
         private static bool Interesting(ushort id, bool s2c) =>
-            s2c ? IsImpact(id) || id == Msg.Spawn || id == Msg.Roster : id == Msg.UseSkill;
+            s2c ? IsImpact(id) || id == Msg.Spawn || id == Msg.Roster || id == Msg.Property : id == Msg.UseSkill;
 
         private void OnMessage(DateTime time, byte[] m, bool s2c)
         {
@@ -86,9 +93,19 @@ namespace SDSOrigin.Core
                 else if (!Process(time, m, s2c) && !KeyConfirmed && IsImpact(id) && s2c)
                 {
                     if (_pending.Count < 20000) _pending.Add((time, m, s2c));
-                    if (++_failsWithTable >= 5)
+                    if (++_failsWithTable >= 5 && _saved != null)
                     {
-                        Log?.Invoke(L.T(_savedTable ? "chave salva não serve mais (atualização do jogo?), reaprendendo"
+                        Log?.Invoke(L.T("a cifra do jogo mudou (atualização?), tentando a chave salva"));
+                        Table = _saved;             // tabela fixa falhou (patch): tenta a última chave que funcionou
+                        _saved = null;
+                        _failsWithTable = 0;
+                        var retry = _pending.ToList(); _pending.Clear();
+                        foreach (var (t2, m2, s2) in retry) Process(t2, m2, s2);
+                    }
+                    else if (_failsWithTable >= 5)
+                    {
+                        Log?.Invoke(L.T(Table == Msg.DefaultTable ? "a cifra do jogo mudou (atualização?), reaprendendo"
+                                      : _savedTable ? "chave salva não serve mais (atualização do jogo?), reaprendendo"
                                                 : "chave errada, reaprendendo"));
                         Table = null;
                         _savedTable = false;
@@ -112,12 +129,12 @@ namespace SDSOrigin.Core
                 {
                     KeyConfirmed = true;
                     Save();
-                    Log?.Invoke(L.T(_savedTable ? "chave salva confirmada" : "chave confirmada"));
+                    Log?.Invoke(L.T(Table == Msg.DefaultTable ? "cifra do jogo confirmada" : _savedTable ? "chave salva confirmada" : "chave confirmada"));
                 }
                 foreach (var h in hits)
                 {
                     h.Time = time;
-                    if (MyId == null && !h.FromObject && _myCasts.ContainsKey(h.CastId))
+                    if (MyId == null && !h.FromObject && _myCasts.TryGetValue(h.CastId, out var sk) && sk == h.Skill)
                     {
                         MyId = h.Attacker;
                         Log?.Invoke(L.F("você é o ator {0}", MyId));
@@ -133,6 +150,12 @@ namespace SDSOrigin.Core
                 var d = KeyLearner.Decrypt(m, Table);
                 if (id == Msg.Spawn) { var s = Parser.Spawn(d); if (s != null) Spawned?.Invoke(s); }
                 else if (id == Msg.Roster) { var r = Parser.Roster(d); if (r.Count > 0) RosterDecoded?.Invoke(r); }
+                else if (id == Msg.Property)
+                {
+                    var r = new Reader(d, Msg.Header);
+                    long actor = r.I64(); int prop = r.U16(); long v = r.I64();
+                    PropertyChanged?.Invoke(actor, prop, v);
+                }
             }
             catch (Exception) { }
             return true;
@@ -159,7 +182,7 @@ namespace SDSOrigin.Core
                 var (_, cast, skill) = Parser.UseSkill(KeyLearner.Decrypt(m, Table));
                 if (!Parser.Printable(skill)) return;
                 if (_myCasts.Count > 5000) _myCasts.Clear();
-                _myCasts[cast] = true;
+                _myCasts[cast] = skill;
             }
             catch (Exception) { }
         }

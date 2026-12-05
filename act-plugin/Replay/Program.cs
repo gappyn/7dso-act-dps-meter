@@ -16,7 +16,7 @@ internal static class Program
         var pkAt = Array.IndexOf(args, "--pktmon-teste");
         if (pkAt >= 0) return PktmonTest(pkAt + 1 < args.Length && int.TryParse(args[pkAt + 1], out var s2) ? s2 : 6);
         var pngAt = Array.IndexOf(args, "--png");
-        var files = args.Where((a, i) => !a.StartsWith("--") && i != pngAt + 1).ToList();
+        var files = args.Where((a, i) => !a.StartsWith("--") && (pngAt < 0 || i != pngAt + 1)).ToList();
         if (files.Count == 0) { Console.WriteLine("uso: Replay [--por-heroi] <captura.pcap> ..."); return 1; }
         var keyFile = Path.Combine(Path.GetTempPath(), "7dso_replay_key.bin");
         if (File.Exists(keyFile)) File.Delete(keyFile);
@@ -28,6 +28,7 @@ internal static class Program
             int ignored = 0;
             eng.Log += s => Console.WriteLine("  [motor] " + s);
             eng.Spawned += s => { combat.OnSpawn(s); };
+            eng.PropertyChanged += combat.OnProperty;
             eng.RosterDecoded += r => { combat.OnRoster(r); Console.WriteLine("  [roster] " + string.Join(", ", r.Values)); };
             long? lateMe = null; int seen = 0; bool late = args.Contains("--me-atrasado");
             eng.MeIdentified += id => { if (late) lateMe = id; else combat.OnMe(id); };
@@ -98,6 +99,7 @@ internal static class Program
         var q = new System.Collections.Concurrent.BlockingCollection<(DateTime, byte[])>();
         eng.Log += s => Console.WriteLine("  [motor] " + s);
         eng.Spawned += combat.OnSpawn;
+        eng.PropertyChanged += combat.OnProperty;
         eng.MeIdentified += combat.OnMe;
         int hits = 0;
         eng.HitDecoded += h => { hits++; combat.Apply(h); };

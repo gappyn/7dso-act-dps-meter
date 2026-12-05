@@ -81,6 +81,7 @@ namespace SDSOrigin.Act
             _engine.Log += Write;
             _engine.HitDecoded += OnHit;
             _engine.Spawned += s => { lock (_combat.Sync) _combat.OnSpawn(s); };
+            _engine.PropertyChanged += (a, p, v) => { lock (_combat.Sync) _combat.OnProperty(a, p, v); };
             _engine.RosterDecoded += r =>
             {
                 lock (_combat.Sync) _combat.OnRoster(r);

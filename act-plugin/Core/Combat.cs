@@ -137,6 +137,13 @@ namespace SDSOrigin.Core
         private readonly HashSet<long> _players = new HashSet<long>();
 
         public void OnSpawn(Spawn s) { _spawns[s.Actor] = s; }
+        /// <summary>10062 propriedade 0 = HP atual: o HP do inimigo fica certo mesmo quando quem bate é outro jogador.</summary>
+        public void OnProperty(long actor, int prop, long value)
+        {
+            if (prop != 0 || value < 0) return;
+            foreach (var f in new[] { Current, CurrentSeg })
+                if (f != null && !f.Ended && f.Enemies.TryGetValue(actor, out var e)) e.LastHp = value;
+        }
         public void OnRoster(Dictionary<long, string> r) { foreach (var kv in r) { _roster[kv.Key] = kv.Value; _players.Add(kv.Key); } }
         /// <summary>Define quem é você e junta as linhas criadas antes disso ("Jogador 1234") na sua.</summary>
         public void OnMe(long id)
