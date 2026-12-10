@@ -18,16 +18,37 @@ namespace SDSOrigin.Core
 
         public HistoryStore(string dir) { _dir = dir; Directory.CreateDirectory(dir); }
 
+        private readonly object _writeLock = new object();
+        private System.Threading.Tasks.Task _last = System.Threading.Tasks.Task.CompletedTask;
+
+        /// <summary>Espera a última gravação terminar (ao fechar o ACT).</summary>
+        public void Flush() { try { _last.Wait(3000); } catch (Exception) { } }
+
+        /// <summary>Copia a luta agora (quem chama segura a trava do combate) e grava o JSON numa thread de fundo: a gravação
+        /// (centenas de KB) rodava na thread da interface com a trava presa, travando overlay e parser no fim de cada luta.</summary>
         public void Save(Fight f)
         {
+            FightDto dto;
+            string file;
             try
             {
-                var file = Path.Combine(_dir, f.Start.ToString("yyyyMMdd-HHmmss") + ".json");
-                using (var fs = File.Create(file)) new DataContractJsonSerializer(typeof(FightDto)).WriteObject(fs, FightDto.From(f));
-                foreach (var old in Directory.GetFiles(_dir, "*.json").OrderByDescending(x => x).Skip(Keep))
-                    File.Delete(old);
+                dto = FightDto.From(f);
+                file = Path.Combine(_dir, f.Start.ToString("yyyyMMdd-HHmmss") + ".json");
             }
-            catch (Exception) { }
+            catch (Exception) { return; }
+            _last = System.Threading.Tasks.Task.Run(() =>
+            {
+                lock (_writeLock)
+                {
+                    try
+                    {
+                        using (var fs = File.Create(file)) new DataContractJsonSerializer(typeof(FightDto)).WriteObject(fs, dto);
+                        foreach (var old in Directory.GetFiles(_dir, "*.json").OrderByDescending(x => x).Skip(Keep))
+                            File.Delete(old);
+                    }
+                    catch (Exception) { }
+                }
+            });
         }
 
         /// <summary>Lutas salvas, da mais recente para a mais antiga.</summary>
@@ -61,7 +82,7 @@ namespace SDSOrigin.Core
 
         [DataContract] private sealed class ActorDto
         {
-            [DataMember] public long Id; [DataMember] public string Name, Hero; [DataMember] public int Deaths;
+            [DataMember] public long Id; [DataMember] public string Name, Hero; [DataMember] public int Deaths, Pot;
             [DataMember] public StatDto Dmg, Heal, Taken;
             [DataMember] public List<KeyStat> DmgBy, HealBy, TakenFrom;
             [DataMember] public List<KeyLong> HeroDmg;
@@ -69,7 +90,7 @@ namespace SDSOrigin.Core
 
             public static ActorDto From(Actor a) => new ActorDto
             {
-                Id = a.Id, Name = a.Name, Hero = a.Hero, Deaths = a.Deaths,
+                Id = a.Id, Name = a.Name, Hero = a.Hero, Deaths = a.Deaths, Pot = a.Potential,
                 Dmg = StatDto.From(a.Damage), Heal = StatDto.From(a.Healing), Taken = StatDto.From(a.Taken),
                 DmgBy = Ks(a.DamageBy), HealBy = Ks(a.HealBy), TakenFrom = Ks(a.TakenFrom),
                 HeroDmg = a.HeroDamage.Select(kv => new KeyLong { K = kv.Key, V = kv.Value }).ToList(),
@@ -78,7 +99,7 @@ namespace SDSOrigin.Core
 
             public Actor To()
             {
-                var a = new Actor { Id = Id, Name = Name, Hero = Hero, Deaths = Deaths, Damage = Dmg?.To() ?? new Stat(), Healing = Heal?.To() ?? new Stat(), Taken = Taken?.To() ?? new Stat() };
+                var a = new Actor { Id = Id, Name = Name, Hero = Hero, Deaths = Deaths, Potential = Pot, Damage = Dmg?.To() ?? new Stat(), Healing = Heal?.To() ?? new Stat(), Taken = Taken?.To() ?? new Stat() };
                 foreach (var (d, l) in new[] { (a.DamageBy, DmgBy), (a.HealBy, HealBy), (a.TakenFrom, TakenFrom) })
                     foreach (var ks in l ?? new List<KeyStat>()) d[ks.K] = ks.S.To();
                 foreach (var kl in HeroDmg ?? new List<KeyLong>()) a.HeroDamage[kl.K] = kl.V;

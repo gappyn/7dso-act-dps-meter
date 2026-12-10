@@ -16,7 +16,11 @@ internal static class Program
         var pkAt = Array.IndexOf(args, "--pktmon-teste");
         if (pkAt >= 0) return PktmonTest(pkAt + 1 < args.Length && int.TryParse(args[pkAt + 1], out var s2) ? s2 : 6);
         var pngAt = Array.IndexOf(args, "--png");
-        var files = args.Where((a, i) => !a.StartsWith("--") && (pngAt < 0 || i != pngAt + 1)).ToList();
+        var evAt = Array.IndexOf(args, "--eventos");
+        var evDir = evAt >= 0 && evAt + 1 < args.Length ? args[evAt + 1] : null;
+        var gAt = Array.IndexOf(args, "--golpes");          // fase 8 do PLANO_MODULOS: golpe a golpe, para comparar com o índice do Python
+        var gArq = gAt >= 0 && gAt + 1 < args.Length ? args[gAt + 1] : null;
+        var files = args.Where((a, i) => !a.StartsWith("--") && (pngAt < 0 || i != pngAt + 1) && (evAt < 0 || i != evAt + 1) && (gAt < 0 || i != gAt + 1)).ToList();
         if (files.Count == 0) { Console.WriteLine("uso: Replay [--por-heroi] <captura.pcap> ..."); return 1; }
         var keyFile = Path.Combine(Path.GetTempPath(), "7dso_replay_key.bin");
         if (File.Exists(keyFile)) File.Delete(keyFile);
@@ -33,8 +37,25 @@ internal static class Program
             long? lateMe = null; int seen = 0; bool late = args.Contains("--me-atrasado");
             eng.MeIdentified += id => { if (late) lateMe = id; else combat.OnMe(id); };
             eng.HitDecoded += h => { if (lateMe.HasValue && ++seen == 40) { combat.OnMe(lateMe.Value); Console.WriteLine("  [teste] identificado depois de 40 golpes"); } };
-            eng.HitDecoded += h => { if (combat.Apply(h).Kind == HitKind.Ignore) ignored++; };
+            EventLog evlog = null;
+            eng.HitDecoded += h => { var cl = combat.Apply(h);if (cl.Kind == HitKind.Ignore) ignored++; try { evlog?.Team(cl); } catch (Exception ex) { Console.WriteLine("  [erro team] " + ex); } };
+            var gw = gArq != null ? new StreamWriter(files.Count > 1 ? Path.Combine(gArq, Path.GetFileNameWithoutExtension(pcap) + "_plugin.csv") : gArq) : null;
+            gw?.WriteLine("hora,atacante,alvo,skill,dano,hp_depois,crit,bloqueio,cura,sem_dano");
+            if (gw != null) eng.HitDecoded += h => gw.WriteLine($"{h.Time:HH:mm:ss.fff},{h.Attacker},{h.Target},{h.Skill},{h.Damage},{h.HpAfter},{(h.Critical ? 1 : 0)},{(h.Block ? 1 : 0)},{(h.Heal ? 1 : 0)},{(h.NoDamage ? 1 : 0)}");
+            if (evDir != null)
+            {
+                evlog = new EventLog(evDir) { Keep = 100000 };
+                evlog.FightWritten += f => Console.WriteLine("  [eventos] " + Path.GetFileName(f));
+                eng.MeIdentified += id => evlog.Me = id;
+                eng.SkillUsed += evlog.SkillUsed;
+                eng.CooldownStarted += evlog.Cooldown;
+                eng.BuffsApplied += evlog.Buffs;
+                eng.BuffRemoved += evlog.BuffRemoved;
+                eng.HitDecoded += evlog.Hit;
+            }
             foreach (var (t, ip) in PcapFile.Read(pcap)) eng.Feed(t, ip);
+            gw?.Dispose();
+            evlog?.Dispose();
             var png = Array.IndexOf(args, "--png");
             if (png >= 0 && png + 1 < args.Length) RenderPngs(combat, args[png + 1], perHero);
             combat.EndFight();
@@ -203,7 +224,7 @@ internal static class Program
             combat.EndFight();
             // histórico: grava e lê de volta
             var store = new HistoryStore(Path.Combine(dir, "historico"));
-            store.Save(combat.History[0]);
+            store.Save(combat.History[0]); store.Flush();
             var back = store.Load()[0];
             Console.WriteLine($"  histórico: original dano {combat.History[0].Players.Values.Sum(a => a.Damage.Total):N0} / {combat.History[0].Segments.Count} enc. " +
                               $"-> lido dano {back.Players.Values.Sum(a => a.Damage.Total):N0} / {back.Segments.Count} enc., título '{back.Title}', " +

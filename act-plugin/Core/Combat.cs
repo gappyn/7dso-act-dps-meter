@@ -55,6 +55,7 @@ namespace SDSOrigin.Core
         }
 
         public string Hero;          // só nas linhas por herói
+        public int Potential;        // só nas linhas por herói (0 = ainda não apareceu)
         public string MainHero => Hero ?? (HeroDamage.Count == 0 ? null : HeroDamage.OrderByDescending(kv => kv.Value).First().Key);
 
         internal static Stat Get(Dictionary<string, Stat> d, string k)
@@ -110,7 +111,9 @@ namespace SDSOrigin.Core
     {
         public HitKind Kind;
         public string Attacker, Victim, Ability, Hero;
-        public long[] Pieces;          // golpes múltiplos separados
+        public string Player;          // nome do jogador sem o herói (só em Damage)
+        public long AttackerId;        // id do jogador já resolvido (invocação -> dono) (só em Damage)
+        public long[] Pieces;         // golpes múltiplos separados
         public Hit Hit;
     }
 
@@ -144,7 +147,16 @@ namespace SDSOrigin.Core
             foreach (var f in new[] { Current, CurrentSeg })
                 if (f != null && !f.Ended && f.Enemies.TryGetValue(actor, out var e)) e.LastHp = value;
         }
-        public void OnRoster(Dictionary<long, string> r) { foreach (var kv in r) { _roster[kv.Key] = kv.Value; _players.Add(kv.Key); } }
+        public void OnRoster(Dictionary<long, string> r)
+        {
+            foreach (var kv in r)
+            {
+                var old = PlayerName(kv.Key);
+                bool unnamed = _players.Contains(kv.Key) && !_roster.ContainsKey(kv.Key) && !(MyId.HasValue && kv.Key == MyId.Value);
+                _roster[kv.Key] = kv.Value; _players.Add(kv.Key);
+                if (unnamed) Rename(old, kv.Value);     // já tinha linha "Jogador 1234": junta no nome
+            }
+        }
         /// <summary>Define quem é você e junta as linhas criadas antes disso ("Jogador 1234") na sua.</summary>
         public void OnMe(long id)
         {
@@ -174,6 +186,7 @@ namespace SDSOrigin.Core
             if (!d.TryGetValue(to, out var dst)) { src.Name = to; d[to] = src; return; }
             Add(dst.Damage, src.Damage); Add(dst.Healing, src.Healing); Add(dst.Taken, src.Taken);
             dst.Deaths += src.Deaths;
+            dst.Potential = Math.Max(dst.Potential, src.Potential);
             foreach (var (a, b) in new[] { (dst.DamageBy, src.DamageBy), (dst.HealBy, src.HealBy), (dst.TakenFrom, src.TakenFrom) })
                 foreach (var kv in b) Add(Actor.Get(a, kv.Key), kv.Value);
             foreach (var kv in src.HeroDamage) dst.HeroDamage[kv.Key] = (dst.HeroDamage.TryGetValue(kv.Key, out var v) ? v : 0) + kv.Value;
@@ -227,11 +240,20 @@ namespace SDSOrigin.Core
             return id;
         }
 
+        public readonly Potentials Potentials = new Potentials();
+
+        private int PotentialOf(long id, string name, string hero, string skill)
+        {
+            if (hero == null) return 0;
+            bool me = MyId.HasValue && id == MyId.Value;
+            return Potentials.See(me ? "*" : name, hero, skill, me || _roster.ContainsKey(id));
+        }
+
         public Classified Apply(Hit h)
         {
             var sk = Names.Skill(h.Skill);
             long atk = Resolve(h.Attacker);
-            if (sk.IsHero || (MyId.HasValue && atk == MyId.Value)) _players.Add(atk);
+            if (atk > 0 && (sk.IsHero || (MyId.HasValue && atk == MyId.Value))) _players.Add(atk);   // -1 = autor desconhecido
             if (h.Heal && _players.Contains(atk)) _players.Add(h.Target);
 
             bool atkPlayer = _players.Contains(atk);
@@ -250,7 +272,7 @@ namespace SDSOrigin.Core
             for (int i = 0; i < n; i++) c.Pieces[i] = h.Damage / n;
             c.Pieces[n - 1] += h.Damage % n;
 
-            // a luta só termina em EndFight (botão Encerrar); o tempo sem dar dano só abre um novo encontro
+            // a luta termina em EndFight (botão Encerrar ou Tick, quando o combate acaba); o tempo sem dar dano só abre um novo encontro
             if (Current == null || Current.Ended)
             {
                 if (c.Kind == HitKind.Heal) { c.Kind = HitKind.Ignore; return c; }   // cura sozinha não abre luta
@@ -264,7 +286,8 @@ namespace SDSOrigin.Core
             }
             if (h.Time > Current.End) Current.End = h.Time;
             if (CurrentSeg != null && !CurrentSeg.Ended && h.Time > CurrentSeg.End) CurrentSeg.End = h.Time;
-            if (c.Kind == HitKind.Damage) { _lastDealt = h.Time; _lastDealtWall = DateTime.Now; }
+            if (c.Kind == HitKind.Damage) { _lastDealt = h.Time; _lastDealtWall = Now(); }
+            if (c.Kind != HitKind.Heal) _lastActionWall = Now();
 
             if (c.Hero != null && c.Kind != HitKind.Taken) _lastHero[atk] = c.Hero;
             switch (c.Kind)
@@ -273,13 +296,16 @@ namespace SDSOrigin.Core
                 {
                     var name = PlayerName(atk);
                     c.Attacker = WithHero(name, c.Hero);
+                    c.Player = name; c.AttackerId = atk;
                     var (en, boss) = EnemyName(h.Target);
                     c.Victim = en;
                     c.Ability = sk.ToString();
-                    foreach (var a in Both(name, atk, c.Hero))
+                    var pot = PotentialOf(atk, name, c.Hero, h.Skill);
+                    foreach (var a in Both(name, atk, c.Hero ?? L.T("Geral")))
                     {
+                        if (a.Hero != null) a.Potential = Math.Max(a.Potential, pot);
                         foreach (var v in c.Pieces) { a.Damage.Add(v, h.Critical, c.Ability); Actor.Get(a.DamageBy, c.Ability).Add(v, h.Critical, c.Ability); }
-                        a.HeroDamage[sk.Hero] = (a.HeroDamage.TryGetValue(sk.Hero, out var hd) ? hd : 0) + h.Damage;
+                        if (c.Hero != null) a.HeroDamage[c.Hero] = (a.HeroDamage.TryGetValue(c.Hero, out var hd) ? hd : 0) + h.Damage;
                         Actor.Tick(a.DamageTl, h.Time, h.Damage);
                     }
                     foreach (var f in Targets())
@@ -296,8 +322,10 @@ namespace SDSOrigin.Core
                     c.Attacker = WithHero(name, c.Hero);
                     c.Victim = PlayerName(h.Target);
                     c.Ability = sk.ToString();
-                    foreach (var a in Both(name, atk, c.Hero))
+                    var pot = PotentialOf(atk, name, c.Hero, h.Skill);
+                    foreach (var a in Both(name, atk, c.Hero ?? L.T("Geral")))
                     {
+                        if (a.Hero != null) a.Potential = Math.Max(a.Potential, pot);
                         foreach (var v in c.Pieces) { a.Healing.Add(v, h.Critical, c.Ability); Actor.Get(a.HealBy, c.Ability).Add(v, h.Critical, c.Ability); }
                         Actor.Tick(a.HealTl, h.Time, h.Damage);
                     }
@@ -312,8 +340,10 @@ namespace SDSOrigin.Core
                     c.Victim = WithHero(name, hero);
                     var msk = Names.Skill(h.Skill);
                     c.Ability = en + ": " + (msk.IsHero ? msk.ToString() : msk.Label);
-                    foreach (var a in Both(name, h.Target, hero))
+                    var pot = PotentialOf(h.Target, name, hero, null);
+                    foreach (var a in Both(name, h.Target, hero ?? L.T("Geral")))
                     {
+                        if (a.Hero != null) a.Potential = Math.Max(a.Potential, pot);
                         foreach (var v in c.Pieces) { a.Taken.Add(v, h.Critical, c.Ability, h.Block); Actor.Get(a.TakenFrom, c.Ability).Add(v, h.Critical, c.Ability, h.Block); }
                         if (h.HpAfter == 0 && h.Damage > 0) a.Deaths++;
                         Actor.Tick(a.TakenTl, h.Time, h.Damage);
@@ -392,11 +422,41 @@ namespace SDSOrigin.Core
 
         public void Reset() => EndFight();
 
-        /// <summary>Chamado pelo relógio da interface: fecha o encontro depois de Idle sem dar dano (a luta continua).</summary>
-        public bool Tick()
+        public Func<DateTime> Now = () => DateTime.Now;          // trocado só em teste
+        private DateTime _lastActionWall;                        // último golpe dado ou levado por qualquer um do grupo
+        private readonly Dictionary<long, DateTime> _outSince = new Dictionary<long, DateTime>();   // ator fora de combate desde
+        private static readonly TimeSpan OutGrace = TimeSpan.FromSeconds(6);    // o jogo às vezes tira e devolve na hora
+        private static readonly TimeSpan MaxQuiet = TimeSpan.FromSeconds(60);   // reserva, se o aviso do jogo não vier
+
+        public void OnBattleState(long actor, int state)
         {
-            if (CurrentSeg != null && !CurrentSeg.Ended && DateTime.Now - _lastDealtWall > Idle) { CloseSegment(); return true; }
-            return false;
+            if (state == 1) _outSince.Remove(actor);
+            else if (!_outSince.ContainsKey(actor))
+            {
+                if (_outSince.Count > 5000) _outSince.Clear();
+                _outSince[actor] = Now();
+            }
+        }
+
+        /// <summary>Chamado pelo relógio da interface: encerra a luta quando o combate acaba (o jogo tirou você de combate e
+        /// ninguém bateu nem apanhou por OutGrace) e fecha o encontro depois de Idle sem dar dano. Devolve a luta encerrada.</summary>
+        public Fight Tick()
+        {
+            if (Current != null && !Current.Ended)
+            {
+                var now = Now();
+                var quiet = now - _lastActionWall;
+                bool left = MyId.HasValue && _outSince.TryGetValue(MyId.Value, out var since) && now - since >= OutGrace;
+                if ((left && quiet >= OutGrace) || quiet >= MaxQuiet)
+                {
+                    var f = Current;
+                    if (f.Players.Values.All(a => a.Damage.Total == 0)) { Current = null; CurrentSeg = null; }   // só apanhou: não suja o histórico
+                    else EndFight();
+                    return f;
+                }
+            }
+            if (CurrentSeg != null && !CurrentSeg.Ended && Now() - _lastDealtWall > Idle) CloseSegment();
+            return null;
         }
     }
 }

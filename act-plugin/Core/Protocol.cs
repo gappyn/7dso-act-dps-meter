@@ -22,7 +22,11 @@ namespace SDSOrigin.Core
         public const ushort Spawn = 10021;             // um ator (monstro, invocação...) apareceu
         public const ushort Roster = 10140;            // lista de jogadores da dungeon
         public const ushort Property = 10062;          // valor de um ator mudou (HP...)
+        public const ushort Cooldown = 10044;          // P2C_SkillRemainedTime: recarga real de uma skill (início/fim em ms)
+        public const ushort BuffList = 10049;          // P2C_ReportBuffInfoList: buffs aplicados/renovados num ator
+        public const ushort BuffRemove = 10050;        // P2C_ReportRemoveBuffInfo: um buff saiu (ator, instância)
 
+        public const ushort BattleState = 10046;       // P2C_ReportBattleState: ator, estado (1 = em combate; 0 e 4 = saiu)
         public static ushort Id(byte[] m) => (ushort)((m[6] << 8) | m[7]);
 
         public static bool ValidHeader(byte[] b, int i, int end)
@@ -56,7 +60,11 @@ namespace SDSOrigin.Core
         private int _start, _end;
         public long SkippedBytes { get; private set; }
 
-        public List<byte[]> Feed(uint seq, byte[] data)
+        private DateTime? _holeSince;                   // quando apareceu o buraco que está sendo esperado
+
+        /// <param name="when">hora do pacote: com ela, um buraco espera 3 s pela retransmissão antes de pular (igual ao
+        /// Leitor do Python, sdso/protocolo/leitor.py); sem ela, pula depois de 256 segmentos adiantados.</param>
+        public List<byte[]> Feed(uint seq, byte[] data, DateTime? when = null)
         {
             var outp = new List<byte[]>();
             if (data.Length == 0) return outp;
@@ -65,8 +73,10 @@ namespace SDSOrigin.Core
             int rel = unchecked((int)(seq - _next.Value));
             if (rel > 0)
             {
-                _ahead[seq] = data;
-                if (_ahead.Count > 256) Resync();      // buraco que não fecha: pula
+                if (!_ahead.ContainsKey(seq)) _ahead[seq] = data;
+                if (_holeSince == null) _holeSince = when;
+                bool skip = when.HasValue && _holeSince.HasValue ? (when.Value - _holeSince.Value).TotalSeconds >= 3 || _ahead.Count > 4096 : _ahead.Count > 256;
+                if (skip) Resync();                    // buraco que não fecha: pula
                 else return outp;
             }
             else Append(data, -rel);
@@ -86,6 +96,7 @@ namespace SDSOrigin.Core
                 }
                 if (!progressed) break;
             }
+            if (_ahead.Count == 0) _holeSince = null;
 
             Cut(outp);
             return outp;
@@ -100,6 +111,7 @@ namespace SDSOrigin.Core
                 _start = _end = 0;
                 _next = e.Current.Key;
             }
+            _holeSince = null;
         }
 
         private void Append(byte[] data, int skip)
@@ -178,6 +190,14 @@ namespace SDSOrigin.Core
         public long Damage, HpAfter;
         public int DamageType, MultiHit;
         public bool Critical, Back, Block, Heal, NoDamage, Burst, Reflect, FromObject;
+    }
+
+    /// <summary>Um buff/debuff de uma mensagem 10049.</summary>
+    public sealed class BuffItem
+    {
+        public long Instance, Source, Start, End;   // End = -1 (2^64-1): sem fim
+        public uint Buff, Stacks;
+        public string Origin;
     }
 
     public sealed class Spawn
@@ -268,6 +288,39 @@ namespace SDSOrigin.Core
                 hits.Add(h);
             }
             return hits;
+        }
+
+        /// <summary>10044: (ator, skill, início ms, fim ms). Duração 0 = recarga devolvida.</summary>
+        public static (long actor, string skill, long start, long end) Cooldown(byte[] m)
+        {
+            var r = new Reader(m, Msg.Header);
+            long actor = r.I64(); r.U16();
+            string skill = r.WStr();
+            return (actor, skill, r.I64(), r.I64());
+        }
+
+        /// <summary>10049: (dono, buffs). Cada item: instância, fonte, id, início, fim, acúmulos, skill de origem.</summary>
+        public static (long owner, List<BuffItem> items) Buffs(byte[] m)
+        {
+            var r = new Reader(m, Msg.Header);
+            long owner = r.I64(); r.I64(); r.U8(); r.U8();
+            int n = r.U16();
+            if (n > 512) throw new FormatException("contagem de buffs");
+            var items = new List<BuffItem>(n);
+            for (int i = 0; i < n; i++)
+            {
+                var b = new BuffItem { Instance = r.I64(), Source = r.I64(), Buff = (uint)r.I32(), Start = r.I64(), End = r.I64(), Stacks = (uint)r.I32(), Origin = r.WStr() };
+                r.I32(); r.I32();
+                items.Add(b);
+            }
+            return (owner, items);
+        }
+
+        /// <summary>10050: (dono, instância removida).</summary>
+        public static (long owner, long instance) BuffRemove(byte[] m)
+        {
+            var r = new Reader(m, Msg.Header);
+            return (r.I64(), r.I64());
         }
 
         /// <summary>10032 (cliente): (herói, id do uso, skill).</summary>

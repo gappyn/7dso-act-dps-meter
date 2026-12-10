@@ -17,6 +17,12 @@ namespace SDSOrigin.Core
         public event Action<long> MeIdentified;
         /// <summary>10062: (ator, propriedade, valor). Propriedade 0 = HP atual.</summary>
         public event Action<long, int, long> PropertyChanged;
+        /// <summary>Eventos para o exportador de logs (7DSOLogs): uso de skill seu, recarga, buffs.</summary>
+        public event Action<DateTime, long, string> SkillUsed;                       // hora, jogador, skill
+        public event Action<DateTime, long, string, long, long> CooldownStarted;     // hora, ator, skill, início ms, fim ms
+        public event Action<DateTime, long, List<BuffItem>> BuffsApplied;            // hora, dono, buffs
+        public event Action<DateTime, long, long> BuffRemoved;                       // hora, dono, instância
+        public event Action<long, int> BattleStateChanged;                           // ator, estado (1 = em combate)
         public event Action<string> Log;
 
         public string KeyFile { get; set; }
@@ -33,6 +39,7 @@ namespace SDSOrigin.Core
         private readonly List<(DateTime t, byte[] m, bool s2c)> _pending = new List<(DateTime, byte[], bool)>();
         // id do uso -> skill. O id é um contador pequeno (48, 49...) que se repete nos golpes de monstros e do boneco:
         // só vale quando a skill também bate (sessao-20261205-055830: o boneco era tomado por você)
+        private long _cand; private int _candN;                 // candidato a novo ator (ver Process)
         private readonly Dictionary<int, string> _myCasts = new Dictionary<int, string>();
         private int _failsWithTable;
         private bool _savedTable;
@@ -74,13 +81,13 @@ namespace SDSOrigin.Core
 
             var key = (src, sport, dst, dport);
             if (!_streams.TryGetValue(key, out var st)) _streams[key] = st = new TcpStream();
-            foreach (var m in st.Feed(seq, payload)) OnMessage(time, m, s2c);
+            foreach (var m in st.Feed(seq, payload, time)) OnMessage(time, m, s2c);
         }
 
         private static bool IsImpact(ushort id) => id == Msg.Impact || id == Msg.ObjImpact || id == Msg.ObjImpactList;
 
         private static bool Interesting(ushort id, bool s2c) =>
-            s2c ? IsImpact(id) || id == Msg.Spawn || id == Msg.Roster || id == Msg.Property : id == Msg.UseSkill;
+            s2c ? IsImpact(id) || id == Msg.Spawn || id == Msg.Roster || id == Msg.Property || id == Msg.Cooldown || id == Msg.BuffList || id == Msg.BuffRemove || id == Msg.BattleState : id == Msg.UseSkill;
 
         private void OnMessage(DateTime time, byte[] m, bool s2c)
         {
@@ -120,7 +127,7 @@ namespace SDSOrigin.Core
         private bool Process(DateTime time, byte[] m, bool s2c)
         {
             var id = Msg.Id(m);
-            if (!s2c) { HandleCast(m); return true; }
+            if (!s2c) { HandleCast(time, m); return true; }
             if (IsImpact(id))
             {
                 var hits = Decode(m, id, Table);
@@ -134,12 +141,22 @@ namespace SDSOrigin.Core
                 foreach (var h in hits)
                 {
                     h.Time = time;
-                    if (MyId == null && !h.FromObject && _myCasts.TryGetValue(h.CastId, out var sk) && sk == h.Skill)
+                    if (!h.FromObject && (MyId == null || h.Attacker != MyId.Value) && _myCasts.TryGetValue(h.CastId, out var sk) && sk == h.Skill)
                     {
+                        if (MyId == null) _candN = 0;
+                        else
+                        {
+                            // o ator muda ao trocar de servidor/instância (entrar numa raid): exige 3 usos seguidos (id + skill batendo) do mesmo
+                            // ator novo antes de trocar; um golpe de outro jogador com o mesmo contador não derruba a identificação
+                            if (_cand == h.Attacker) _candN++; else { _cand = h.Attacker; _candN = 1; }
+                            if (_candN < 3) { Hits++; HitDecoded?.Invoke(h); continue; }
+                            _candN = 0;
+                        }
                         MyId = h.Attacker;
                         Log?.Invoke(L.F("você é o ator {0}", MyId));
                         MeIdentified?.Invoke(MyId.Value);
                     }
+                    if (MyId.HasValue && h.Attacker == MyId.Value) _candN = 0;
                     Hits++;
                     HitDecoded?.Invoke(h);
                 }
@@ -150,6 +167,10 @@ namespace SDSOrigin.Core
                 var d = KeyLearner.Decrypt(m, Table);
                 if (id == Msg.Spawn) { var s = Parser.Spawn(d); if (s != null) Spawned?.Invoke(s); }
                 else if (id == Msg.Roster) { var r = Parser.Roster(d); if (r.Count > 0) RosterDecoded?.Invoke(r); }
+                else if (id == Msg.Cooldown) { var c = Parser.Cooldown(d); CooldownStarted?.Invoke(time, c.actor, c.skill, c.start, c.end); }
+                else if (id == Msg.BuffList) { var b = Parser.Buffs(d); BuffsApplied?.Invoke(time, b.owner, b.items); }
+                else if (id == Msg.BuffRemove) { var b = Parser.BuffRemove(d); BuffRemoved?.Invoke(time, b.owner, b.instance); }
+                else if (id == Msg.BattleState) { var r = new Reader(d, Msg.Header); long actor = r.I64(); BattleStateChanged?.Invoke(actor, r.U16()); }
                 else if (id == Msg.Property)
                 {
                     var r = new Reader(d, Msg.Header);
@@ -175,12 +196,13 @@ namespace SDSOrigin.Core
             foreach (var (t, m, s2c) in replay) Process(t, m, s2c);
         }
 
-        private void HandleCast(byte[] m)
+        private void HandleCast(DateTime time, byte[] m)
         {
             try
             {
-                var (_, cast, skill) = Parser.UseSkill(KeyLearner.Decrypt(m, Table));
+                var (player, cast, skill) = Parser.UseSkill(KeyLearner.Decrypt(m, Table));
                 if (!Parser.Printable(skill)) return;
+                SkillUsed?.Invoke(time, player, skill);
                 if (_myCasts.Count > 5000) _myCasts.Clear();
                 _myCasts[cast] = skill;
             }

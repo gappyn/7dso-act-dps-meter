@@ -12,7 +12,7 @@ namespace SDSOrigin.Act
         public string MyName = "";                 // vazio = "You"/"Você" conforme o idioma
         public string Language = "English";        // English | Português
         public string MyActorId = "";          // seu id de ator, lembrado entre sessões
-        public bool OverlayVisible = true, Locked, AltOnly = true, PerHero, FeedAct = true, Collapsed;
+        public bool OverlayVisible = true, Locked, AltOnly = true, PerHero, FeedAct = true, Collapsed, ExportEvents = true, ExportTeam = true;
         public int X = 200, Y = 200, W = 400, H = 260;
         public double Opacity = 0.9;
         public int IdleSeconds = 10;
